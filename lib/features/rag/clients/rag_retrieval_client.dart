@@ -25,7 +25,7 @@ abstract class RagRetrievalClient {
     int limit = 20,
     List<String>? preferredCourses,
     bool prefersLongProject = false,
-    String? excludeCuisine,
+    List<String>? excludeCuisines,
   });
 
   /// Queries the `search_walkin_sql_discover` RPC for a curated selection
@@ -56,7 +56,7 @@ class StubRetrievalClient implements RagRetrievalClient {
     int limit = 20,
     List<String>? preferredCourses,
     bool prefersLongProject = false,
-    String? excludeCuisine,
+    List<String>? excludeCuisines,
   }) async {
     return const [];
   }

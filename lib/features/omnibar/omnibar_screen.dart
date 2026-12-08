@@ -9,6 +9,7 @@ import 'package:uuid/uuid.dart';
 import '../../app/app_shell.dart';
 import '../../app/routes/router.dart';
 import '../../core/providers/connectivity_provider.dart';
+import '../../core/widgets/memoix_snackbar.dart';
 import '../ai/ai_settings_provider.dart';
 import '../ai/services/ai_service.dart';
 import '../ai/services/memoix_ai_service.dart';
@@ -18,8 +19,10 @@ import '../../shared/widgets/course_card.dart';
 import '../rag/models/rag_query_result.dart';
 import '../rag/services/omni_query_classifier.dart';
 import '../rag/services/rag_retrieval_service.dart';
+import '../rag/services/walkin_ranker.dart';
 import '../recipes/models/course.dart';
 import '../recipes/screens/recipe_detail_screen.dart';
+import 'walkin_result_tile.dart';
 import '../../core/database/app_database.dart' hide Recipe, Course;
 import '../cellar/models/cellar_entry.dart';
 import '../cellar/repository/cellar_repository.dart';
@@ -108,19 +111,8 @@ const Set<String> _generalAndMealCourses = {'mains', 'soups', 'soup', 'brunch', 
 // Affinity map: for each non-general context, the exact recipe course slugs
 // that are eligible. Domains (pizzas, smoking, modernist) are included for
 // completeness but are gated by their own functions, not _isCourseEligible().
-const Map<MealContext, Set<String>> _mealContextCourses = {
-  MealContext.breakfast: {'brunch'},
-  MealContext.lunch: {'mains', 'soups', 'soup', 'sandwiches', 'salad', 'sides', 'standalone'},
-  MealContext.dinner: {'mains', 'soups', 'soup', 'sandwiches', 'pizzas', 'smoking',
-                       'modernist', 'vegn', 'sides', 'salad'},
-  MealContext.dessert: {'desserts'},
-  MealContext.bread: {'breads'},
-  MealContext.drink: {'drinks'},
-  MealContext.cheese: {'cheese'},
-  MealContext.cellar: {'cellar'},
-  MealContext.snack: {'apps', 'standalone', 'sides', 'salad', 'pickles', 'sandwiches'},
-  MealContext.charcuterie: {'cheese', 'pickles'},
-};
+// Shared with the Walk-in ranker so both treat meal times identically.
+const Map<MealContext, Set<String>> _mealContextCourses = mealContextCourses;
 
 bool _isCourseEligible(String course, MealContext context) {
   final slug = course.toLowerCase();
@@ -204,16 +196,7 @@ int _scoreCandidate(_OmniCandidate c) {
   return score;
 }
 
-int? _parseTimeMinutes(String? time) {
-  if (time == null || time.isEmpty) return null;
-  final t = time.toLowerCase();
-  final hrMatch = RegExp(r'(\d+)\s*h').firstMatch(t);
-  final minMatch = RegExp(r'(\d+)\s*m').firstMatch(t);
-  int total = 0;
-  if (hrMatch != null) total += int.parse(hrMatch.group(1)!) * 60;
-  if (minMatch != null) total += int.parse(minMatch.group(1)!);
-  return total > 0 ? total : null;
-}
+int? _parseTimeMinutes(String? time) => RagQueryResult.parseTimeMinutes(time);
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Reason line selection
@@ -339,6 +322,12 @@ List<_OmniCandidate> _selectSuggestions(
     }
     if (classification.wantsUntried) {
       filtered = filtered.where((c) => c.cookCount == 0).toList();
+    }
+    if (classification.excludeCuisine != null) {
+      filtered = filtered
+          .where((c) =>
+              !cuisineMatchesTerm(c.cuisine, classification.excludeCuisine))
+          .toList();
     }
     return filtered;
   }
@@ -1158,6 +1147,57 @@ void _navigateToWalkin(RagQueryResult result, VoidCallback onClose) {
   });
 }
 
+/// Lowercased cuisines the user has cooked at least once, from saved recipes.
+/// Only consulted when the query signals novelty.
+Set<String> _triedCuisines(WidgetRef ref) {
+  final recipes = ref.read(allRecipesProvider).value ?? const <Recipe>[];
+  return {
+    for (final r in recipes)
+      if (r.cookCount > 0 && (r.cuisine?.trim().isNotEmpty ?? false))
+        r.cuisine!.trim().toLowerCase(),
+  };
+}
+
+/// Runs the blended Walk-in search. A failure of every layer shows the
+/// standard snackbar and returns an empty response instead of throwing.
+Future<WalkinSearchResponse> _runWalkinSearch(
+  WidgetRef ref,
+  String query,
+  OmniQueryClassification classification, {
+  required bool useVector,
+  int limit = 10,
+}) async {
+  final service = ref.read(ragRetrievalServiceProvider);
+  final tried =
+      classification.wantsUntried ? _triedCuisines(ref) : const <String>{};
+  try {
+    return await service.search(
+      query,
+      classification,
+      useVector: useVector,
+      triedCuisines: tried,
+      limit: limit,
+    );
+  } catch (e) {
+    debugPrint('Walk-in search failed: $e');
+    MemoixSnackBar.showError('The Walk-in could not be searched. Try again shortly.');
+    return WalkinSearchResponse.empty;
+  }
+}
+
+/// Unfiltered Walk-in selection with the same failure handling as
+/// [_runWalkinSearch].
+Future<List<WalkinMatch>> _runWalkinDiscover(WidgetRef ref, {int limit = 20}) async {
+  final service = ref.read(ragRetrievalServiceProvider);
+  try {
+    return await service.discover(limit: limit);
+  } catch (e) {
+    debugPrint('Walk-in discover failed: $e');
+    MemoixSnackBar.showError('The Walk-in could not be searched. Try again shortly.');
+    return const <WalkinMatch>[];
+  }
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // RAG results shell — toggle chip + content dispatch
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1251,38 +1291,25 @@ class _WalkinSection extends ConsumerStatefulWidget {
 }
 
 class _WalkinSectionState extends ConsumerState<_WalkinSection> {
-  Future<List<RagQueryResult>>? _future;
+  Future<WalkinSearchResponse>? _future;
   String? _lastQuery;
   bool _showingDiscover = false;
-  Future<List<RagQueryResult>>? _discoverFuture;
+  Future<List<WalkinMatch>>? _discoverFuture;
   Future<Map<String, String>>? _reasonsFuture;
 
-  Future<List<RagQueryResult>> _resolve() {
+  /// Routing: a BYOK key enables vector ranking. The structured layer gates
+  /// either way, so the key never changes which hard filters apply.
+  Future<WalkinSearchResponse> _resolve() {
     if (_future == null || _lastQuery != widget.query) {
       _lastQuery = widget.query;
       final hasActiveProvider =
           ref.read(aiSettingsProvider.notifier).hasActiveProvider;
-      if (hasActiveProvider && widget.classification.isUnmappable) {
-        _future = ref.read(ragRetrievalServiceProvider).sqlDiscover();
-      } else if (hasActiveProvider) {
-        _future = ref.read(ragRetrievalServiceProvider).query(
-          widget.query,
-          cuisine: widget.classification.cuisinesForFilter?.firstOrNull,
-          course: widget.classification.detectedCourse,
-        );
-      } else {
-        _future = ref.read(ragRetrievalServiceProvider).sqlFilter(
-          query: widget.query,
-          cuisine: widget.classification.cuisinesForFilter,
-          course: widget.classification.detectedCourse,
-          ingredient: widget.classification.detectedIngredient,
-          maxTimeMinutes: widget.classification.maxTimeMinutes,
-          wantsUntried: widget.classification.wantsUntried,
-          preferredCourses: widget.classification.preferredCourses,
-          prefersLongProject: widget.classification.prefersLongProject,
-          excludeCuisine: widget.classification.excludeCuisine,
-        );
-      }
+      _future = _runWalkinSearch(
+        ref,
+        widget.query,
+        widget.classification,
+        useVector: hasActiveProvider,
+      );
     }
     return _future!;
   }
@@ -1303,13 +1330,13 @@ class _WalkinSectionState extends ConsumerState<_WalkinSection> {
   }
 
   Future<Map<String, String>> _generateReasons(
-    List<RagQueryResult> results,
+    List<WalkinMatch> matches,
   ) async {
     try {
       final service = ref.read(aiServiceProvider);
       final response = await service.sendMessage(AiRequest(
         systemPrompt: WalkinReasonLinePrompt.buildSystemPrompt(),
-        text: WalkinReasonLinePrompt.buildUserMessage(widget.query, results),
+        text: WalkinReasonLinePrompt.buildUserMessage(widget.query, matches),
         temperature: 0.7,
       ));
       if (!response.isSuccess) return {};
@@ -1321,7 +1348,9 @@ class _WalkinSectionState extends ConsumerState<_WalkinSection> {
           final name = item['name'] is String ? item['name'] as String : null;
           final reason = item['reason'] is String ? item['reason'] as String : null;
           if (name != null && reason != null) {
-            map[name] = reason;
+            final clean =
+                WalkinReasonLinePrompt.sanitize(reason, query: widget.query);
+            if (clean != null) map[name] = clean;
           }
         }
       }
@@ -1364,9 +1393,7 @@ class _WalkinSectionState extends ConsumerState<_WalkinSection> {
                   onPressed: () {
                     setState(() {
                       _showingDiscover = true;
-                      _discoverFuture = ref
-                          .read(ragRetrievalServiceProvider)
-                          .sqlDiscover(limit: 20);
+                      _discoverFuture = _runWalkinDiscover(ref);
                     });
                   },
                   child: Text(
@@ -1382,7 +1409,7 @@ class _WalkinSectionState extends ConsumerState<_WalkinSection> {
         );
       }
 
-      return FutureBuilder<List<RagQueryResult>>(
+      return FutureBuilder<List<WalkinMatch>>(
         future: _discoverFuture,
         builder: (context, snapshot) {
           if (!snapshot.hasData || snapshot.data!.isEmpty) {
@@ -1410,7 +1437,7 @@ class _WalkinSectionState extends ConsumerState<_WalkinSection> {
                     padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
                     itemCount: results.length,
                     itemBuilder: (_, i) => _WalkinResultTile(
-                      result: results[i],
+                      match: results[i],
                       onClose: widget.onClose,
                     ),
                   ),
@@ -1422,13 +1449,13 @@ class _WalkinSectionState extends ConsumerState<_WalkinSection> {
       );
     }
 
-    return FutureBuilder<List<RagQueryResult>>(
+    return FutureBuilder<WalkinSearchResponse>(
       future: _resolve(),
       builder: (context, snapshot) {
-        if (!snapshot.hasData || snapshot.data!.isEmpty) {
+        if (!snapshot.hasData || snapshot.data!.matches.isEmpty) {
           return const SizedBox.shrink();
         }
-        final results = snapshot.data!;
+        final results = snapshot.data!.matches;
         if (hasActiveProvider && _reasonsFuture == null) {
           WidgetsBinding.instance.addPostFrameCallback((_) {
             if (mounted) {
@@ -1463,9 +1490,9 @@ class _WalkinSectionState extends ConsumerState<_WalkinSection> {
                       padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
                       itemCount: results.length,
                       itemBuilder: (_, i) => _WalkinResultTile(
-                        result: results[i],
+                        match: results[i],
                         onClose: widget.onClose,
-                        reason: reasons[results[i].name],
+                        reason: reasons[results[i].result.name],
                       ),
                     );
                   },
@@ -1500,52 +1527,28 @@ class _WalkinCollectionView extends ConsumerStatefulWidget {
 }
 
 class _WalkinCollectionViewState extends ConsumerState<_WalkinCollectionView> {
-  Future<List<RagQueryResult>>? _future;
-  Future<List<RagQueryResult>>? _discoverFuture;
+  Future<WalkinSearchResponse>? _future;
+  Future<List<WalkinMatch>>? _discoverFuture;
   String? _lastQuery;
   bool _showAll = false;
   String? _selectedCourse;
 
   static const int _showMoreThreshold = 5;
 
-  Future<List<RagQueryResult>> _resolve() {
+  Future<WalkinSearchResponse> _resolve() {
     if (_future == null || _lastQuery != widget.query) {
       _lastQuery = widget.query;
-      final cuisines = widget.classification.cuisinesForFilter;
-      if (cuisines != null && cuisines.length > 1) {
-        _future = _resolveMultiCuisine(cuisines);
-      } else {
-        _future = ref
-            .read(ragRetrievalServiceProvider)
-            .query(
-              widget.query,
-              limit: 20,
-              cuisine: cuisines?.first,
-              course: widget.classification.detectedCourse,
-            );
-      }
+      final hasActiveProvider =
+          ref.read(aiSettingsProvider.notifier).hasActiveProvider;
+      _future = _runWalkinSearch(
+        ref,
+        widget.query,
+        widget.classification,
+        useVector: hasActiveProvider,
+        limit: 20,
+      );
     }
     return _future!;
-  }
-
-  Future<List<RagQueryResult>> _resolveMultiCuisine(
-    List<String> cuisines,
-  ) async {
-    final service = ref.read(ragRetrievalServiceProvider);
-    final futures = cuisines.map(
-      (c) => service.query(
-        widget.query,
-        limit: 20,
-        cuisine: c,
-        course: widget.classification.detectedCourse,
-      ),
-    );
-    final batches = await Future.wait(futures);
-    final seen = <String>{};
-    return batches
-        .expand((r) => r)
-        .where((r) => seen.add('${r.name}|${r.courseLabel}'))
-        .toList();
   }
 
   /// True when exactly one of cuisine/course is detected (broad query).
@@ -1568,9 +1571,8 @@ class _WalkinCollectionViewState extends ConsumerState<_WalkinCollectionView> {
     }
   }
 
-  Future<List<RagQueryResult>> _resolveDiscover() {
-    _discoverFuture ??=
-        ref.read(ragRetrievalServiceProvider).sqlDiscover();
+  Future<List<WalkinMatch>> _resolveDiscover() {
+    _discoverFuture ??= _runWalkinDiscover(ref);
     return _discoverFuture!;
   }
 
@@ -1588,7 +1590,7 @@ class _WalkinCollectionViewState extends ConsumerState<_WalkinCollectionView> {
     // fall back to local suggestion view.
     if (!hasTaxonomy) {
       if (!hasActiveProvider) {
-        return FutureBuilder<List<RagQueryResult>>(
+        return FutureBuilder<List<WalkinMatch>>(
           future: _resolveDiscover(),
           builder: (context, snapshot) {
             if (snapshot.connectionState == ConnectionState.waiting) {
@@ -1612,13 +1614,13 @@ class _WalkinCollectionViewState extends ConsumerState<_WalkinCollectionView> {
       );
     }
 
-    return FutureBuilder<List<RagQueryResult>>(
+    return FutureBuilder<WalkinSearchResponse>(
       future: _resolve(),
       builder: (context, snapshot) {
         if (snapshot.connectionState == ConnectionState.waiting) {
           return const Center(child: CircularProgressIndicator());
         }
-        if (!snapshot.hasData || snapshot.data!.isEmpty) {
+        if (!snapshot.hasData || snapshot.data!.matches.isEmpty) {
           final theme = Theme.of(context);
           return Center(
             child: Text(
@@ -1629,7 +1631,7 @@ class _WalkinCollectionViewState extends ConsumerState<_WalkinCollectionView> {
             ),
           );
         }
-        final results = snapshot.data!;
+        final results = snapshot.data!.matches;
         return _isBroad
             ? _buildBroadView(context, results)
             : _buildSpecificView(context, results);
@@ -1640,11 +1642,11 @@ class _WalkinCollectionViewState extends ConsumerState<_WalkinCollectionView> {
   /// Broad: one taxonomy detected — group results by course and show
   /// [CourseCard]s. Tapping a card drills into a flat result list for that
   /// course.
-  Widget _buildBroadView(BuildContext context, List<RagQueryResult> results) {
+  Widget _buildBroadView(BuildContext context, List<WalkinMatch> results) {
     final theme = Theme.of(context);
-    final Map<String, List<RagQueryResult>> grouped = {};
+    final Map<String, List<WalkinMatch>> grouped = {};
     for (final r in results) {
-      (grouped[r.courseLabel] ??= []).add(r);
+      (grouped[r.result.courseLabel] ??= []).add(r);
     }
 
     if (_selectedCourse != null) {
@@ -1667,7 +1669,7 @@ class _WalkinCollectionViewState extends ConsumerState<_WalkinCollectionView> {
                 ),
                 const SizedBox(height: 8),
                 ...courseResults.map(
-                  (r) => _WalkinResultTile(result: r, onClose: widget.onClose),
+                  (r) => _WalkinResultTile(match: r, onClose: widget.onClose),
                 ),
               ],
             ),
@@ -1726,7 +1728,7 @@ class _WalkinCollectionViewState extends ConsumerState<_WalkinCollectionView> {
   }
 
   /// Specific: two taxonomy parameters detected — flat list with show more.
-  Widget _buildSpecificView(BuildContext context, List<RagQueryResult> results) {
+  Widget _buildSpecificView(BuildContext context, List<WalkinMatch> results) {
     final theme = Theme.of(context);
     final visible = _showAll
         ? results
@@ -1750,7 +1752,7 @@ class _WalkinCollectionViewState extends ConsumerState<_WalkinCollectionView> {
               ),
               const SizedBox(height: 8),
               ...visible.map(
-                (r) => _WalkinResultTile(result: r, onClose: widget.onClose),
+                (r) => _WalkinResultTile(match: r, onClose: widget.onClose),
               ),
               if (hasMore) ...[
                 const SizedBox(height: 4),
@@ -1777,77 +1779,25 @@ class _WalkinCollectionViewState extends ConsumerState<_WalkinCollectionView> {
 // ─────────────────────────────────────────────────────────────────────────────
 
 class _WalkinResultTile extends StatelessWidget {
-  final RagQueryResult result;
+  final WalkinMatch match;
   final VoidCallback onClose;
   final String? reason;
 
   const _WalkinResultTile({
-    required this.result,
+    required this.match,
     required this.onClose,
     this.reason,
   });
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final dateLabel = _formatLastCooked(result.lastCookedAt);
-
-    return InkWell(
-      borderRadius: BorderRadius.circular(8),
+    final result = match.result;
+    return WalkinResultTile(
+      match: match,
+      courseLabel: _courseDisplayName(result.courseLabel),
+      lastCookedLabel: _formatLastCooked(result.lastCookedAt),
+      reason: reason,
       onTap: () => _navigateToWalkin(result, onClose),
-      child: Padding(
-        padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 4),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              children: [
-                Text(
-                  _courseDisplayName(result.courseLabel),
-                  style: theme.textTheme.labelSmall?.copyWith(
-                    color: theme.colorScheme.onSurfaceVariant,
-                  ),
-                ),
-                if (dateLabel.isNotEmpty) ...[
-                  const SizedBox(width: 8),
-                  Text(
-                    '·',
-                    style: TextStyle(color: theme.colorScheme.onSurfaceVariant),
-                  ),
-                  const SizedBox(width: 8),
-                  Text(
-                    dateLabel,
-                    style: theme.textTheme.labelSmall?.copyWith(
-                      color: theme.colorScheme.onSurfaceVariant,
-                    ),
-                  ),
-                ],
-              ],
-            ),
-            const SizedBox(height: 2),
-            Text(
-              result.name,
-              style: theme.textTheme.bodyLarge?.copyWith(
-                color: theme.colorScheme.onSurface,
-              ),
-            ),
-            if (reason != null) ...[
-              const SizedBox(height: 4),
-              Text(
-                reason!,
-                style: theme.textTheme.bodySmall?.copyWith(
-                  color: theme.colorScheme.onSurfaceVariant,
-                  fontStyle: FontStyle.italic,
-                ),
-              ),
-            ],
-            Divider(
-              height: 24,
-              color: theme.colorScheme.outlineVariant,
-            ),
-          ],
-        ),
-      ),
     );
   }
 }

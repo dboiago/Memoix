@@ -1,3 +1,8 @@
+-- Replaces the earlier signature (p_exclude_cuisine text, no last_cooked_at).
+DROP FUNCTION IF EXISTS search_walkin_sql_filter(
+  text, text[], text, text, text, int, bool, int, text[], bool, text
+);
+
 CREATE OR REPLACE FUNCTION search_walkin_sql_filter(
   p_query text DEFAULT NULL,
   p_cuisine text[] DEFAULT NULL,
@@ -9,7 +14,7 @@ CREATE OR REPLACE FUNCTION search_walkin_sql_filter(
   p_match_count int DEFAULT 20,
   p_preferred_courses text[] DEFAULT NULL,
   p_prefers_long_project bool DEFAULT FALSE,
-  p_exclude_cuisine text DEFAULT NULL
+  p_exclude_cuisines text[] DEFAULT NULL
 )
 RETURNS TABLE (
   name text,
@@ -24,6 +29,7 @@ RETURNS TABLE (
   tags text[],
   is_favourite bool,
   cook_count int,
+  last_cooked_at timestamptz,
   rating int,
   similarity_score float
 )
@@ -56,6 +62,7 @@ AS $$
       COALESCE(
         (rt.payload->'recipe'->>'cookCount')::int, 0
       )                                                  AS cook_count,
+      (rt.payload->'recipe'->>'lastCookedAt')::timestamptz AS last_cooked_at,
       COALESCE(
         (rt.payload->'recipe'->>'rating')::int, 0
       )                                                  AS rating,
@@ -92,6 +99,24 @@ AS $$
                    OR lower(rt.payload->'entry'->>'name') ILIKE '%' || lower(p_query) || '%'
                  )
             THEN 2.0
+            ELSE 0.0
+          END
+        + CASE
+            WHEN p_prefers_long_project
+                 AND (
+                   COALESCE(
+                     (regexp_match(
+                       rt.payload->'recipe'->>'time', '(\d+)\s*h'
+                     ))[1]::int * 60, 0
+                   )
+                   +
+                   COALESCE(
+                     (regexp_match(
+                       rt.payload->'recipe'->>'time', '(\d+)\s*m'
+                     ))[1]::int, 0
+                   )
+                 ) >= 60
+            THEN 6.0
             ELSE 0.0
           END
       )                                                  AS similarity_score
@@ -178,55 +203,21 @@ AS $$
              ILIKE '%' || lower(p_query) || '%'
       )
 
-      -- Long-project filter
+      -- Cuisine exclusion: names or regions expanded by the client
       AND (
-        NOT p_prefers_long_project
-        OR COALESCE(
-             jsonb_array_length(rt.payload->'recipe'->'directions'), 0
-           ) >= 6
-        OR (
-          COALESCE(
-            (regexp_match(
-              rt.payload->'recipe'->>'time', '(\d+)\s*h'
-            ))[1]::int * 60, 0
-          )
-          +
-          COALESCE(
-            (regexp_match(
-              rt.payload->'recipe'->>'time', '(\d+)\s*m'
-            ))[1]::int, 0
-          )
-        ) >= 90
-        OR (
-          rt.domain_type = 'smoking'
-          AND (
-            COALESCE(
-              (regexp_match(
-                rt.payload->'recipe'->>'time', '(\d+)\s*h'
-              ))[1]::int * 60, 0
-            )
-            +
-            COALESCE(
-              (regexp_match(
-                rt.payload->'recipe'->>'time', '(\d+)\s*m'
-              ))[1]::int, 0
-            )
-          ) >= 30
-        )
-      )
-
-      -- Cuisine exclusion
-      AND (
-        p_exclude_cuisine IS NULL
-        OR trim(p_exclude_cuisine) = ''
-        OR upper(rt.payload->'recipe'->>'cuisine') != upper(p_exclude_cuisine)
+        p_exclude_cuisines IS NULL
+        OR array_length(p_exclude_cuisines, 1) IS NULL
+        OR rt.payload->'recipe'->>'cuisine' IS NULL
+        OR upper(rt.payload->'recipe'->>'cuisine') != ALL(
+             SELECT upper(trim(x)) FROM unnest(p_exclude_cuisines) x
+           )
       )
   )
 
   SELECT
     name, course_label, cuisine, region, "time",
     ingredient_names, domain_type, technique, difficulty,
-    tags, is_favourite, cook_count, rating, similarity_score
+    tags, is_favourite, cook_count, last_cooked_at, rating, similarity_score
   FROM candidates
   ORDER BY similarity_score DESC
   LIMIT p_match_count

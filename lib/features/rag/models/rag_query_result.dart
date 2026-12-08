@@ -1,3 +1,10 @@
+/// Which retrieval layer produced a [RagQueryResult].
+///
+/// Only [vector] scores are cosine similarities in [0, 1]. A [structured]
+/// score is an unbounded weighted SQL score and must not be read as a
+/// similarity band.
+enum RagMatchSource { vector, structured }
+
 /// A single result returned by the RAG retrieval pipeline.
 ///
 /// Mirrors the data shape of the omnibar's internal candidate model so that
@@ -58,6 +65,9 @@ class RagQueryResult {
   /// (e.g. `'pizza'`, `'smoking'`). Null when not specified.
   final String? domainType;
 
+  /// Retrieval layer that produced this row. Defaults to [RagMatchSource.structured].
+  final RagMatchSource source;
+
   const RagQueryResult({
     required this.name,
     required this.courseLabel,
@@ -75,13 +85,67 @@ class RagQueryResult {
     this.difficulty,
     this.tags = const [],
     this.domainType,
+    this.source = RagMatchSource.structured,
   });
+
+  /// Parses strings such as `'45m'`, `'1h 20m'` or `'2 hours'` into minutes.
+  /// Returns null when the string is empty or carries no duration.
+  static int? parseTimeMinutes(String? time) {
+    if (time == null || time.isEmpty) return null;
+    final t = time.toLowerCase();
+    final hrMatch = RegExp(r'(\d+)\s*h').firstMatch(t);
+    final minMatch = RegExp(r'(\d+)\s*m').firstMatch(t);
+    int total = 0;
+    if (hrMatch != null) total += int.parse(hrMatch.group(1)!) * 60;
+    if (minMatch != null) total += int.parse(minMatch.group(1)!);
+    return total > 0 ? total : null;
+  }
+
+  /// [time] in minutes, or null when unknown.
+  int? get timeMinutes => parseTimeMinutes(time);
+
+  /// Vector similarity band (`'strong'`, `'moderate'`, `'weak'`). Null unless
+  /// this row came from the vector layer.
+  String? get similarityBand {
+    if (source != RagMatchSource.vector) return null;
+    if (similarityScore >= 0.75) return 'strong';
+    if (similarityScore >= 0.5) return 'moderate';
+    return 'weak';
+  }
+
+  /// Copy of this result with a new score and/or source. Used when a
+  /// structured row is also found by the vector layer.
+  RagQueryResult copyWith({double? similarityScore, RagMatchSource? source}) {
+    return RagQueryResult(
+      name: name,
+      courseLabel: courseLabel,
+      isFavourite: isFavourite,
+      cookCount: cookCount,
+      isMemoix: isMemoix,
+      similarityScore: similarityScore ?? this.similarityScore,
+      lastCookedAt: lastCookedAt,
+      time: time,
+      isPitNote: isPitNote,
+      cuisine: cuisine,
+      ingredientNames: ingredientNames,
+      region: region,
+      technique: technique,
+      difficulty: difficulty,
+      tags: tags,
+      domainType: domainType,
+      source: source ?? this.source,
+    );
+  }
 
   /// Deserializes a [RagQueryResult] from a Supabase response row.
   ///
   /// Expects snake_case keys as returned by a Postgres function or RPC call.
-  factory RagQueryResult.fromJson(Map<String, dynamic> json) {
+  factory RagQueryResult.fromJson(
+    Map<String, dynamic> json, {
+    RagMatchSource source = RagMatchSource.structured,
+  }) {
     return RagQueryResult(
+      source: source,
       name: json['name'] as String,
       courseLabel: json['course_label'] as String,
       isFavourite: json['is_favourite'] as bool? ?? false,

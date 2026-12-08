@@ -24,7 +24,15 @@ class OmniQueryClassification {
   /// True when the query signals the user has time for a long project.
   final bool prefersLongProject;
   /// Cuisine to hard-exclude, extracted from aversion phrases (e.g. "sick of Italian").
+  /// May name a single cuisine or a whole region (e.g. "asian").
   final String? excludeCuisine;
+  /// True when the query asks for recipes the user has not made in a while
+  /// ("what haven't I had in a while", "forgotten"). Distinct from
+  /// [wantsUntried]: it ranks high-cookCount, old-lastCookedAt recipes up.
+  final bool wantsForgotten;
+  /// True for cozy / comfort / warm / rainy vibes. Ranks braised and slow
+  /// recipes above quick, light ones. Never a hard filter.
+  final bool prefersSlowCooked;
 
   const OmniQueryClassification({
     required this.type,
@@ -37,11 +45,59 @@ class OmniQueryClassification {
     this.preferredCourses = const [],
     this.prefersLongProject = false,
     this.excludeCuisine,
+    this.wantsForgotten = false,
+    this.prefersSlowCooked = false,
   });
+
+  OmniQueryClassification copyWith({
+    bool? wantsForgotten,
+    bool? prefersSlowCooked,
+  }) {
+    return OmniQueryClassification(
+      type: type,
+      detectedCuisines: detectedCuisines,
+      detectedCourse: detectedCourse,
+      detectedIngredient: detectedIngredient,
+      maxTimeMinutes: maxTimeMinutes,
+      wantsUntried: wantsUntried,
+      mealContext: mealContext,
+      preferredCourses: preferredCourses,
+      prefersLongProject: prefersLongProject,
+      excludeCuisine: excludeCuisine,
+      wantsForgotten: wantsForgotten ?? this.wantsForgotten,
+      prefersSlowCooked: prefersSlowCooked ?? this.prefersSlowCooked,
+    );
+  }
 
   /// Lowercased cuisine list for RPC filter_cuisine calls.
   List<String>? get cuisinesForFilter =>
       detectedCuisines?.map((c) => c.toLowerCase()).toList();
+
+  /// True when the query carries a hard filter: cuisine, course, ingredient,
+  /// max time or an excluded cuisine. Hard filters gate results; everything
+  /// else only influences ranking.
+  bool get hasHardFilters =>
+      (detectedCuisines != null && detectedCuisines!.isNotEmpty) ||
+      detectedCourse != null ||
+      detectedIngredient != null ||
+      maxTimeMinutes != null ||
+      excludeCuisine != null;
+
+  /// Lowercased cuisine names covered by [excludeCuisine]. A region such as
+  /// "asian" expands to every known cuisine in that region so that SQL, which
+  /// compares exact names, excludes them too.
+  List<String> get excludedCuisineNames {
+    final term = excludeCuisine?.trim().toLowerCase();
+    if (term == null || term.isEmpty) return const [];
+    final names = <String>{term};
+    for (final c in Cuisine.all) {
+      if (cuisineMatchesTerm(c.name, term)) names.add(c.name.toLowerCase());
+    }
+    for (final key in ContinentMapping.cuisineToContinent.keys) {
+      if (cuisineMatchesTerm(key, term)) names.add(key);
+    }
+    return names.toList();
+  }
 
   /// True when no structured SQL signals can be derived from this classification.
   /// Used to detect vibe queries that cannot be meaningfully served without a
@@ -49,12 +105,42 @@ class OmniQueryClassification {
   bool get isUnmappable =>
       preferredCourses.isEmpty &&
       !prefersLongProject &&
+      !wantsForgotten &&
+      !prefersSlowCooked &&
       excludeCuisine == null &&
       (detectedCuisines == null || detectedCuisines!.isEmpty) &&
       detectedCourse == null &&
       detectedIngredient == null &&
       maxTimeMinutes == null;
 }
+
+/// True when [cuisine] is [term] itself or belongs to the region named by
+/// [term] (e.g. "Japanese" matches "asian"). Case-insensitive.
+bool cuisineMatchesTerm(String? cuisine, String? term) {
+  if (cuisine == null || term == null) return false;
+  final c = cuisine.trim().toLowerCase();
+  final t = term.trim().toLowerCase();
+  if (c.isEmpty || t.isEmpty) return false;
+  if (c == t) return true;
+  return Cuisine.continentFor(cuisine)?.toLowerCase() == t ||
+      ContinentMapping.getContinentFromCuisine(c)?.toLowerCase() == t;
+}
+
+/// Course slugs eligible for each meal context. Shared by the local omnibar
+/// and the Walk-in ranker so both treat meal times identically.
+const Map<MealContext, Set<String>> mealContextCourses = {
+  MealContext.breakfast: {'brunch'},
+  MealContext.lunch: {'mains', 'soups', 'soup', 'sandwiches', 'salad', 'sides', 'standalone'},
+  MealContext.dinner: {'mains', 'soups', 'soup', 'sandwiches', 'pizzas', 'smoking',
+                       'modernist', 'vegn', 'sides', 'salad'},
+  MealContext.dessert: {'desserts'},
+  MealContext.bread: {'breads'},
+  MealContext.drink: {'drinks'},
+  MealContext.cheese: {'cheese'},
+  MealContext.cellar: {'cellar'},
+  MealContext.snack: {'apps', 'standalone', 'sides', 'salad', 'pickles', 'sandwiches'},
+  MealContext.charcuterie: {'cheese', 'pickles'},
+};
 
 abstract class OmniQueryClassifier {
   OmniQueryClassification classify(String query);
@@ -64,7 +150,7 @@ class HeuristicQueryClassifier implements OmniQueryClassifier {
   const HeuristicQueryClassifier();
 
   static const List<String> _vibeMarkers = [
-    'comfort', 'heavy', 'light', 'fresh', 'warm', 'rainy', 'weekend',
+    'comfort', 'heavy', 'light', 'fresh', 'warm', 'rainy', 'raining', 'weekend',
     'cozy', 'sick of', 'tired of', 'nothing', 'avoid',
   ];
 
@@ -84,13 +170,23 @@ class HeuristicQueryClassifier implements OmniQueryClassifier {
   @override
   OmniQueryClassification classify(String query) {
     final q = query.toLowerCase();
+    return _classifyCore(query).copyWith(
+      wantsForgotten: _extractWantsForgotten(q),
+      prefersSlowCooked: _extractPrefersSlowCooked(q),
+    );
+  }
+
+  OmniQueryClassification _classifyCore(String query) {
+    final q = query.toLowerCase();
 
     // Pre-compute intent fields from a single pass over the query.
     final mealCtx = _extractMeal(q);
     final rawTime = _extractTime(q);
+    final prefersLongProject = _extractPrefersLongProject(q);
     // Apply meal-context time defaults when no explicit time is present.
+    // A long-project signal lifts the default ceiling entirely.
     int? resolvedTime = rawTime;
-    if (resolvedTime == null) {
+    if (resolvedTime == null && !prefersLongProject) {
       if (mealCtx == MealContext.lunch)      resolvedTime = 40;
       if (mealCtx == MealContext.breakfast)  resolvedTime = 30;
       if (mealCtx == MealContext.snack)      resolvedTime = 15;
@@ -98,18 +194,18 @@ class HeuristicQueryClassifier implements OmniQueryClassifier {
     final ingredient = _extractIngredient(q);
     final untried = _extractUntried(q);
     final preferredCourses = _extractPreferredCourses(q);
-    final prefersLongProject = _extractPrefersLongProject(q);
     final excludeCuisine = _extractExcludeCuisine(q);
 
-    final (:cuisine, :course, :matchCount) = _scanTaxonomy(q);
+    final (:cuisine, :course, :matchCount) = _scanTaxonomy(q, excludeCuisine);
 
     // Step 0: Cuisine-browse intent.
     // Collect ALL cuisine terms from ContinentMapping that match word boundaries.
     // If at least one matches and no meal-context word is present, return a
-    // browse/collection result immediately.
+    // browse/collection result immediately. Excluded cuisines are skipped so a
+    // query never both requires and excludes the same cuisine.
     final List<String> matchedCuisines = [];
     for (final key in ContinentMapping.cuisineToCountry.keys) {
-      if (_matchesBoundary(q, key)) {
+      if (_matchesBoundary(q, key) && !cuisineMatchesTerm(key, excludeCuisine)) {
         matchedCuisines.add(_toTitleCase(key));
       }
     }
@@ -265,12 +361,14 @@ class HeuristicQueryClassifier implements OmniQueryClassifier {
       RegExp(r'\b(untried|never made|new|test|backlog)\b',
           caseSensitive: false).hasMatch(q);
 
-  ({String? cuisine, String? course, int matchCount}) _scanTaxonomy(String q) {
+  ({String? cuisine, String? course, int matchCount}) _scanTaxonomy(
+      String q, String? excludeCuisine) {
     String? firstCuisine;
     String? firstCourse;
     int matchCount = 0;
 
     for (final c in Cuisine.all) {
+      if (cuisineMatchesTerm(c.name, excludeCuisine)) continue;
       if (_matchesBoundary(q, c.name.toLowerCase())) {
         firstCuisine ??= c.name;
         matchCount++;
@@ -305,7 +403,8 @@ class HeuristicQueryClassifier implements OmniQueryClassifier {
       courses.addAll(['soup', 'salad', 'sides']);
     }
     if (_matchesBoundary(q, 'cozy') || _matchesBoundary(q, 'comfort') ||
-        _matchesBoundary(q, 'warm') || _matchesBoundary(q, 'hearty') || _matchesBoundary(q, 'rainy')) {
+        _matchesBoundary(q, 'warm') || _matchesBoundary(q, 'hearty') ||
+        _matchesBoundary(q, 'rainy') || _matchesBoundary(q, 'raining')) {
       courses.addAll(['mains', 'soup']);
     }
     if (_matchesBoundary(q, 'heavy') || _matchesBoundary(q, 'rich') || _matchesBoundary(q, 'indulgent')) {
@@ -321,11 +420,45 @@ class HeuristicQueryClassifier implements OmniQueryClassifier {
       q.contains('day off') ||
       q.contains('taking my time');
 
+  bool _extractPrefersSlowCooked(String q) =>
+      RegExp(r'\b(cozy|comfort|warm|rainy|raining)\b').hasMatch(q);
+
+  /// Recency signal: "what haven't I had in a while", "haven't made in a
+  /// while", "forgotten". Deliberately not part of [_extractUntried].
+  bool _extractWantsForgotten(String q) =>
+      RegExp(r'\bforgotten\b').hasMatch(q) ||
+      RegExp(r'\bforgot about\b').hasMatch(q) ||
+      RegExp(
+        r"\bhaven['’]?t\s+[^.?!,;]*?\b(?:in a while|in ages|for a while|lately|in some time)\b",
+      ).hasMatch(q);
+
+  static final RegExp _aversionPattern = RegExp(
+    r"\b(?:sick of|tired of|avoid|no|don['’]?t feel like|do not feel like)\s+([a-z]+(?:\s+[a-z]+)?)",
+    caseSensitive: false,
+  );
+
+  /// Extracts a cuisine (or cuisine region) to exclude. Only terms that
+  /// resolve to a known cuisine or region count, so "no dairy" excludes
+  /// nothing.
   String? _extractExcludeCuisine(String q) {
-    final m = RegExp(
-      r'\b(?:sick of|tired of|avoid|no)\s+([a-z]+)\b',
-      caseSensitive: false,
-    ).firstMatch(q);
-    return m?.group(1)?.trim().toLowerCase();
+    for (final m in _aversionPattern.allMatches(q)) {
+      final words = m.group(1)!.trim().toLowerCase().split(RegExp(r'\s+'));
+      final candidates = [
+        if (words.length > 1) words.join(' '),
+        words.first,
+      ];
+      for (final candidate in candidates) {
+        if (_isKnownCuisineTerm(candidate)) return candidate;
+      }
+    }
+    return null;
   }
+
+  bool _isKnownCuisineTerm(String term) =>
+      Cuisine.byName(term) != null ||
+      ContinentMapping.cuisineToCountry.containsKey(term) ||
+      ContinentMapping.cuisineToContinent.containsKey(term) ||
+      Cuisine.continents.any((c) => c.toLowerCase() == term) ||
+      ContinentMapping.allContinents
+          .any((c) => c != 'All' && c.toLowerCase() == term);
 }

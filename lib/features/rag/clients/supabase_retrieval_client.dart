@@ -217,7 +217,10 @@ class SupabaseRetrievalClient implements RagRetrievalClient {
 
     final rows = result as List<dynamic>;
     return rows
-        .map((row) => RagQueryResult.fromJson(row as Map<String, dynamic>))
+        .map((row) => RagQueryResult.fromJson(
+              row as Map<String, dynamic>,
+              source: RagMatchSource.vector,
+            ))
         .toList();
   }
 
@@ -233,7 +236,7 @@ class SupabaseRetrievalClient implements RagRetrievalClient {
     int limit = 20,
     List<String>? preferredCourses,
     bool prefersLongProject = false,
-    String? excludeCuisine,
+    List<String>? excludeCuisines,
   }) async {
     final params = <String, dynamic>{
       'p_match_count': limit,
@@ -247,7 +250,8 @@ class SupabaseRetrievalClient implements RagRetrievalClient {
       if (preferredCourses != null && preferredCourses.isNotEmpty)
         'p_preferred_courses': preferredCourses,
       if (prefersLongProject) 'p_prefers_long_project': true,
-      if (excludeCuisine != null) 'p_exclude_cuisine': excludeCuisine,
+      if (excludeCuisines != null && excludeCuisines.isNotEmpty)
+        'p_exclude_cuisines': excludeCuisines,
     };
 
     final dynamic result = await _supabaseClient.rpc(

@@ -5,6 +5,39 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 import '../clients/rag_retrieval_client.dart';
 import '../clients/supabase_retrieval_client.dart';
 import '../models/rag_query_result.dart';
+import 'omni_query_classifier.dart';
+import 'walkin_ranker.dart';
+
+/// Outcome of a blended Walk-in search.
+class WalkinSearchResponse {
+  /// Gated, ranked, diversified results.
+  final List<WalkinMatch> matches;
+
+  /// True when vector similarity contributed to ranking.
+  final bool usedVector;
+
+  /// True when a vector call was requested but failed and the response was
+  /// served from the structured (SQL) layer instead.
+  final bool vectorFellBack;
+
+  const WalkinSearchResponse({
+    required this.matches,
+    this.usedVector = false,
+    this.vectorFellBack = false,
+  });
+
+  static const WalkinSearchResponse empty = WalkinSearchResponse(matches: []);
+}
+
+/// Thrown when no retrieval layer could answer. Callers show a clean message
+/// rather than an empty screen.
+class WalkinSearchException implements Exception {
+  final Object cause;
+  const WalkinSearchException(this.cause);
+
+  @override
+  String toString() => 'WalkinSearchException: $cause';
+}
 
 /// Exposes semantic recipe retrieval to the rest of the application.
 ///
@@ -13,7 +46,159 @@ import '../models/rag_query_result.dart';
 class RagRetrievalService {
   final RagRetrievalClient _client;
 
+  /// SECURITY: Hard timeout applied to every retrieval call.
+  static const Duration _timeout = Duration(seconds: 10);
+
+  /// Candidates are over-fetched so that gating, ranking and the per-cuisine
+  /// cap still have enough rows to fill a response.
+  static const int _minCandidatePool = 60;
+
   RagRetrievalService(this._client);
+
+  /// Blended Walk-in search.
+  ///
+  /// Structured filters are the gate: a result that violates a hard filter in
+  /// [classification] (cuisine, course, max time, ingredient, excluded
+  /// cuisine) is never returned, whatever its vector similarity. Vector
+  /// similarity ranks and widens the set on top of the gate. A query with no
+  /// hard filters (a vibe query) may be served by vector ranking alone.
+  ///
+  /// When [useVector] is false, or the vector call fails, the structured layer
+  /// answers on its own. Throws [WalkinSearchException] only when no layer
+  /// could answer.
+  Future<WalkinSearchResponse> search(
+    String text,
+    OmniQueryClassification classification, {
+    required bool useVector,
+    Set<String> triedCuisines = const {},
+    int limit = 10,
+    DateTime? now,
+  }) async {
+    final pool = limit * 3 > _minCandidatePool ? limit * 3 : _minCandidatePool;
+    final gated = classification.hasHardFilters;
+
+    List<RagQueryResult>? vectorRows;
+    List<RagQueryResult>? structuredRows;
+    Object? vectorError;
+    Object? structuredError;
+
+    Future<void> runVector() async {
+      try {
+        vectorRows = await _client
+            .query(
+              text,
+              limit: pool,
+              cuisine: _singleCuisine(classification),
+              course: classification.detectedCourse,
+            )
+            .timeout(_timeout);
+      } catch (e) {
+        vectorError = e;
+      }
+    }
+
+    Future<void> runStructured() async {
+      try {
+        structuredRows = await _structured(classification, pool)
+            .timeout(_timeout);
+      } catch (e) {
+        structuredError = e;
+      }
+    }
+
+    if (!useVector) {
+      await runStructured();
+    } else if (gated) {
+      await Future.wait([runVector(), runStructured()]);
+    } else {
+      await runVector();
+      if (vectorRows == null) await runStructured();
+    }
+
+    final vector = vectorRows;
+    final structured = structuredRows;
+    if (vector == null && structured == null) {
+      throw WalkinSearchException(structuredError ?? vectorError ?? 'no result');
+    }
+
+    final merged = _merge(structured ?? const [], vector ?? const [], classification);
+    final matches = WalkinRanker.rank(
+      merged,
+      classification,
+      triedCuisines: triedCuisines,
+      now: now,
+      limit: limit,
+    );
+    return WalkinSearchResponse(
+      matches: matches,
+      usedVector: vector != null,
+      vectorFellBack: useVector && vector == null,
+    );
+  }
+
+  /// Curated, unfiltered Walk-in selection, capped per cuisine.
+  Future<List<WalkinMatch>> discover({int limit = 20}) async {
+    final rows = await _client
+        .sqlDiscover(limit: limit * 3)
+        .timeout(_timeout);
+    final matches = rows.map(WalkinMatch.unranked).toList();
+    return WalkinRanker.capPerCuisine(
+      matches,
+      WalkinRanker.defaultMaxPerCuisine,
+      limit: limit,
+    );
+  }
+
+  /// Structured layer. Vibe queries with nothing to filter on fall back to the
+  /// discovery set. The raw query text is deliberately not sent: SQL treats it
+  /// as a dish-name match, so a sentence such as "it's raining out" would
+  /// match no name and empty the result set.
+  Future<List<RagQueryResult>> _structured(
+    OmniQueryClassification c,
+    int pool,
+  ) {
+    if (c.isUnmappable) return _client.sqlDiscover(limit: pool);
+    return _client.sqlFilter(
+      cuisine: c.cuisinesForFilter,
+      course: c.detectedCourse,
+      ingredient: c.detectedIngredient,
+      maxTimeMinutes: c.maxTimeMinutes,
+      wantsUntried: c.wantsUntried,
+      limit: pool,
+      preferredCourses: c.preferredCourses,
+      prefersLongProject: c.prefersLongProject,
+      excludeCuisines: c.excludedCuisineNames,
+    );
+  }
+
+  String? _singleCuisine(OmniQueryClassification c) {
+    final cuisines = c.cuisinesForFilter;
+    return cuisines != null && cuisines.length == 1 ? cuisines.first : null;
+  }
+
+  /// Unions structured rows with vector rows that pass the gate. A row found
+  /// by both keeps its structured fields and takes the vector similarity.
+  List<RagQueryResult> _merge(
+    List<RagQueryResult> structured,
+    List<RagQueryResult> vector,
+    OmniQueryClassification c,
+  ) {
+    final byKey = <String, RagQueryResult>{
+      for (final s in structured) WalkinRanker.keyOf(s): s,
+    };
+    for (final v in vector) {
+      if (!WalkinGate.passes(v, c)) continue;
+      final key = WalkinRanker.keyOf(v);
+      final existing = byKey[key];
+      byKey[key] = existing == null
+          ? v
+          : existing.copyWith(
+              similarityScore: v.similarityScore,
+              source: RagMatchSource.vector,
+            );
+    }
+    return byKey.values.toList();
+  }
 
   /// Returns the [limit] most semantically relevant results for [query],
   /// ranked by similarity score descending.
@@ -39,7 +224,7 @@ class RagRetrievalService {
     int limit = 20,
     List<String>? preferredCourses,
     bool prefersLongProject = false,
-    String? excludeCuisine,
+    List<String>? excludeCuisines,
   }) {
     return _client.sqlFilter(
       query: query,
@@ -52,7 +237,7 @@ class RagRetrievalService {
       limit: limit,
       preferredCourses: preferredCourses,
       prefersLongProject: prefersLongProject,
-      excludeCuisine: excludeCuisine,
+      excludeCuisines: excludeCuisines,
     );
   }
 

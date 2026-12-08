@@ -1,3 +1,18 @@
+## Unreleased
+
+### Added
+- Walk-in omnibar: structured filters now gate every result (cuisine, course, max time, ingredient, excluded cuisine) and vector similarity ranks on top; vibe queries with no hard filters may use vector ranking alone
+- Walk-in omnibar: recency signal for "haven't had in a while" and "forgotten" queries; high cookCount with an old lastCookedAt ranks up, distinct from the untried filter
+- Walk-in omnibar: comfort vibes (raining, cozy, warm, comfort) rank braised, soup and mains above quick and light recipes; long-project queries lift the time ceiling and rank recipes of 60 minutes or more first
+- Walk-in omnibar: per-cuisine result cap when no cuisine is named; untried cuisines preferred when the query signals novelty
+- Walk-in omnibar: every result shows its cuisine, time and what it matched on
+- Walk-in omnibar: BYOK reason lines are checked against the reason-line rules and dropped if they break them
+
+### Changed
+- Walk-in omnibar: "I don't feel like Asian" style aversions are recognised; a region excludes every cuisine in it on both the SQL and vector paths
+- Walk-in omnibar: a failed vector call falls back to SQL; a failed SQL call shows the standard snackbar
+- Supabase: `search_walkin_sql_filter` takes `p_exclude_cuisines text[]` and no longer hard-filters long projects (it ranks them); both Walk-in SQL functions return `last_cooked_at`. Re-run both scripts in `supabase/`
+
 ## Memoix - v2.1.0+12 - 2026-06-02
 
 ### Added
