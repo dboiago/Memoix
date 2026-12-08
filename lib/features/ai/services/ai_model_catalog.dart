@@ -10,6 +10,13 @@ import 'ai_key_storage.dart';
 /// How long a cached live model list is trusted before it is refetched.
 const Duration kAiModelCacheTtl = Duration(days: 7);
 
+/// Version of the cached list format and the filtering rules that produced
+/// it. Bump it whenever the filters change so older cached lists are
+/// discarded and refetched instead of hiding models for up to 7 days.
+/// 1 (unwritten): lists from before versioning, including the gpt-3.5/gpt-4
+/// allow-list era. 2: current rules.
+const int kAiModelCacheVersion = 2;
+
 /// Timeout for a model-list request (AGENTS.md: 10 seconds max).
 const Duration kAiModelFetchTimeout = Duration(seconds: 10);
 
@@ -393,6 +400,7 @@ class AiModelCatalog {
         await prefs.setString(
           _cacheKey(provider),
           jsonEncode({
+            'version': kAiModelCacheVersion,
             'fetchedAt': fetchedAt.toUtc().toIso8601String(),
             'models': models,
           }),
@@ -436,6 +444,10 @@ class AiModelCatalog {
     if (raw == null) return null;
     try {
       final json = jsonDecode(raw) as Map<String, dynamic>;
+      // A missing or older version means the list was written under earlier
+      // filtering rules: discard it so it is refetched, not shown or reused.
+      final version = json['version'];
+      if (version is! int || version < kAiModelCacheVersion) return null;
       final fetchedAt = DateTime.parse(json['fetchedAt'] as String);
       final models = (json['models'] as List).cast<String>();
       if (models.isEmpty) return null;

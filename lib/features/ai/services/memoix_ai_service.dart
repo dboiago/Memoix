@@ -120,16 +120,6 @@ class MemoixAiService implements AiService {
         temperature: temperature,
       );
       return AiResponse.success(json);
-    } on TimeoutException {
-      return const AiResponse.error(
-        'The request timed out. Try again or choose a different provider.',
-        AiErrorType.timeout,
-      );
-    } on SocketException {
-      return const AiResponse.error(
-        'No internet connection. Check your network and try again.',
-        AiErrorType.noInternet,
-      );
     } on Exception catch (e) {
       // The sampling policy missed this model: it rejected `temperature`.
       // Retry exactly once with every sampling parameter omitted, for this
@@ -141,22 +131,40 @@ class MemoixAiService implements AiService {
           apiKey,
           model,
           systemPrompt,
-          e,
         );
       }
-      return classifyError(e, provider);
+      return _failureResponse(e, provider);
     }
   }
 
-  /// The single retry after a temperature rejection. If it also fails, the
-  /// specific temperature message is returned for the original error.
+  /// Maps a failed call to its user-facing response: timeout, no internet,
+  /// or the classified API error.
+  AiResponse _failureResponse(Exception e, AiProvider provider) {
+    if (e is TimeoutException) {
+      return const AiResponse.error(
+        'The request timed out. Try again or choose a different provider.',
+        AiErrorType.timeout,
+      );
+    }
+    if (e is SocketException) {
+      return const AiResponse.error(
+        'No internet connection. Check your network and try again.',
+        AiErrorType.noInternet,
+      );
+    }
+    return classifyError(e, provider);
+  }
+
+  /// The single retry after a temperature rejection. If it fails, that
+  /// failure is classified on its own merits: only another temperature /
+  /// unsupported-parameter 400 produces the "failed even without temperature"
+  /// message; a network drop, 429, 503, 401 and so on keep their own messages.
   Future<AiResponse> _retryWithoutSampling(
     AiRequest request,
     AiProvider provider,
     String apiKey,
     String model,
     String systemPrompt,
-    Exception original,
   ) async {
     try {
       final json = await _callProvider(
@@ -169,8 +177,8 @@ class MemoixAiService implements AiService {
         omitSampling: true,
       );
       return AiResponse.success(json);
-    } catch (_) {
-      return classifyError(original, provider);
+    } on Exception catch (e) {
+      return _failureResponse(e, provider);
     }
   }
 
@@ -320,14 +328,13 @@ class MemoixAiService implements AiService {
         rawError: rawForClipboard,
       );
     }
-    // A 400 that names temperature (or an unsupported parameter / value) means
-    // the model rejected a sampling parameter. By the time it is shown here
-    // the one-time retry without sampling parameters has already failed (or
-    // the error came from a path that does not retry).
+    // A 400 that names temperature (or an unsupported parameter / value).
+    // The one-time retry has already omitted every sampling parameter by the
+    // time this is shown, so the message must not blame temperature.
     if (isTemperatureRejection(e)) {
       return AiResponse.error(
-        'This model does not support temperature 0. '
-        'Choose a non-reasoning model in Settings → Agents.',
+        'This model was unable to handle the request.'
+        'Choose a different model in Settings → Agents.',
         AiErrorType.invalidToken,
         rawError: rawForClipboard,
       );

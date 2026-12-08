@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -394,6 +395,27 @@ void main() {
       }
     });
 
+    test('Claude dated ids read the version, not the date', () {
+      // claude-sonnet-4-20250514 is 4.0 (not 4.20), so it still sends.
+      expect(
+        shouldSendTemperature(AiProvider.claude, 'claude-sonnet-4-20250514'),
+        isTrue,
+      );
+      // claude-sonnet-4-5-20250929 is 4.5, so it still sends.
+      expect(
+        shouldSendTemperature(
+          AiProvider.claude,
+          'claude-sonnet-4-5-20250929',
+        ),
+        isTrue,
+      );
+      // claude-opus-4-7-20250101 is 4.7, so it omits.
+      expect(
+        shouldSendTemperature(AiProvider.claude, 'claude-opus-4-7-20250101'),
+        isFalse,
+      );
+    });
+
     test('Gemini omits temperature from 3.5 on', () {
       for (final id in [
         'gemini-3.5-flash-lite',
@@ -539,7 +561,7 @@ void main() {
       expect(config.selectedModel, 'gpt-4o');
     });
 
-    test('a failed retry shows the temperature message and stops at two calls',
+    test('a retry that fails with a temperature 400 shows the new message',
         () async {
       final bodies = <Map<String, dynamic>>[];
       final response =
@@ -548,9 +570,102 @@ void main() {
       expect(bodies, hasLength(2));
       expect(
         response.errorMessage,
-        'This model does not support temperature 0. '
-        'Choose a non-reasoning model in Settings → Agents.',
+        'This model was unable to handle the request.'
+        'Choose a different model in Settings → Agents.',
       );
+      expect(response.errorMessage, isNot(contains('non-reasoning')));
+    });
+
+    group('retry failure keeps its own message', () {
+      /// First call is rejected for temperature; the retry fails with
+      /// [retryFailure].
+      Future<AiResponse> failRetryWith(
+        List<Map<String, dynamic>> bodies,
+        http.Response Function() retryFailure,
+      ) {
+        return send(
+          bodies,
+          (body) => body.containsKey('temperature')
+              ? reply(400, temperatureError)
+              : retryFailure(),
+        );
+      }
+
+      void expectOwnMessage(
+        AiResponse response,
+        List<Map<String, dynamic>> bodies,
+        String startsWith,
+      ) {
+        expect(bodies, hasLength(2)); // no second retry
+        expect(response.errorMessage, startsWith(startsWith));
+        expect(
+          response.errorMessage,
+          isNot(contains('failed even without temperature')),
+        );
+      }
+
+      test('network drop shows no internet', () async {
+        final bodies = <Map<String, dynamic>>[];
+        final response = await failRetryWith(
+          bodies,
+          () => throw const SocketException('offline'),
+        );
+        expectOwnMessage(response, bodies, 'No internet connection');
+      });
+
+      test('timeout shows the timeout message', () async {
+        final bodies = <Map<String, dynamic>>[];
+        final response = await failRetryWith(
+          bodies,
+          () => throw TimeoutException('slow'),
+        );
+        expectOwnMessage(response, bodies, 'The request timed out');
+      });
+
+      test('429 shows rate-limited', () async {
+        final bodies = <Map<String, dynamic>>[];
+        final response = await failRetryWith(
+          bodies,
+          () => reply(429, '{"error":{"message":"slow down"}}'),
+        );
+        expectOwnMessage(response, bodies, 'OpenAI is rate-limited');
+      });
+
+      test('503 shows temporarily unavailable', () async {
+        final bodies = <Map<String, dynamic>>[];
+        final response = await failRetryWith(bodies, () => reply(503, '{}'));
+        expectOwnMessage(
+          response,
+          bodies,
+          'OpenAI is temporarily unavailable',
+        );
+      });
+
+      test('401 shows invalid key and 403 shows access denied', () async {
+        var bodies = <Map<String, dynamic>>[];
+        var response = await failRetryWith(
+          bodies,
+          () => reply(401, '{"error":{"message":"bad key"}}'),
+        );
+        expectOwnMessage(response, bodies, 'Invalid API key');
+
+        bodies = <Map<String, dynamic>>[];
+        response = await failRetryWith(
+          bodies,
+          () => reply(403, '{"error":{"message":"denied"}}'),
+        );
+        expectOwnMessage(response, bodies, 'Access denied');
+      });
+
+      test('any other error shows the generic error with the API message',
+          () async {
+        final bodies = <Map<String, dynamic>>[];
+        final response = await failRetryWith(
+          bodies,
+          () => reply(500, '{"error":{"message":"boom"}}'),
+        );
+        expectOwnMessage(response, bodies, 'OpenAI error (500): boom');
+      });
     });
 
     test('other errors are never retried', () async {
@@ -612,6 +727,66 @@ void main() {
   });
 
   group('catalog', () {
+    test('a cache written before versioning is discarded and refetched',
+        () async {
+      for (final version in <Object?>[null, 1]) {
+        SharedPreferences.setMockInitialValues({
+          'ai_model_cache_openai': jsonEncode({
+            if (version != null) 'version': version,
+            'fetchedAt': DateTime.now().toUtc().toIso8601String(),
+            'models': ['gpt-4o', 'gpt-4.1'], // allow-list era
+          }),
+        });
+
+        var calls = 0;
+        final list = await _catalog(() {
+          calls++;
+          return _liveClient(AiProvider.openai);
+        }).load(AiProvider.openai);
+
+        expect(calls, 1, reason: 'version $version');
+        expect(list.source, AiModelListSource.live);
+        expect(list.models, containsAll(['gpt-6', 'gpt-5.5', 'o1']));
+      }
+    });
+
+    test('a discarded old cache is not reused when the refetch fails',
+        () async {
+      SharedPreferences.setMockInitialValues({
+        'ai_model_cache_openai': jsonEncode({
+          'fetchedAt': DateTime.now().toUtc().toIso8601String(),
+          'models': ['gpt-4o'],
+        }),
+      });
+
+      final list = await _catalog(
+        () => _failingClient(const SocketException('offline')),
+      ).load(AiProvider.openai);
+
+      expect(list.isFallback, isTrue);
+      expect(list.failure, AiModelFetchFailure.network);
+    });
+
+    test('a current-version cache is served without a refetch', () async {
+      SharedPreferences.setMockInitialValues({
+        'ai_model_cache_openai': jsonEncode({
+          'version': kAiModelCacheVersion,
+          'fetchedAt': DateTime.now().toUtc().toIso8601String(),
+          'models': ['gpt-6'],
+        }),
+      });
+
+      var calls = 0;
+      final list = await _catalog(() {
+        calls++;
+        return _liveClient(AiProvider.openai);
+      }).load(AiProvider.openai);
+
+      expect(calls, 0);
+      expect(list.source, AiModelListSource.cached);
+      expect(list.models, ['gpt-6']);
+    });
+
     test('requests use https, the stored key and the right headers', () async {
       final seen = <http.BaseRequest>[];
       for (final provider in [
