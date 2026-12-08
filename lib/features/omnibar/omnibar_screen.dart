@@ -1171,13 +1171,19 @@ Future<WalkinSearchResponse> _runWalkinSearch(
   final tried =
       classification.wantsUntried ? _triedCuisines(ref) : const <String>{};
   try {
-    return await service.search(
+    final response = await service.search(
       query,
       classification,
       useVector: useVector,
       triedCuisines: tried,
       limit: limit,
     );
+    // A keyed, unmappable query falls back to the discover set when vector is
+    // empty. If that is empty too, say so rather than hiding the panel silently.
+    if (useVector && classification.isUnmappable && response.matches.isEmpty) {
+      MemoixSnackBar.showError('The Walk-in has nothing to show for that right now.');
+    }
+    return response;
   } catch (e) {
     debugPrint('Walk-in search failed: $e');
     MemoixSnackBar.showError('The Walk-in could not be searched. Try again shortly.');

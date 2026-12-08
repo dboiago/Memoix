@@ -10,6 +10,7 @@ class _FakeClient extends RagRetrievalClient {
   List<RagQueryResult>? vector;
   List<RagQueryResult>? structured;
   List<RagQueryResult> discoverRows = const [];
+  bool discoverFails = false;
 
   int vectorCalls = 0;
   int sqlFilterCalls = 0;
@@ -61,6 +62,7 @@ class _FakeClient extends RagRetrievalClient {
   @override
   Future<List<RagQueryResult>> sqlDiscover({int limit = 20}) async {
     discoverCalls++;
+    if (discoverFails) throw Exception('discover unavailable');
     return discoverRows;
   }
 }
@@ -217,6 +219,125 @@ void main() {
         ];
       final res = await RagRetrievalService(client).discover();
       expect(res, hasLength(4));
+    });
+  });
+
+  group('unmappable queries with a key', () {
+    for (final query in ['surprise me', 'something good']) {
+      test('"$query" has nothing to map', () {
+        expect(classifier.classify(query).isUnmappable, isTrue);
+      });
+    }
+
+    test('an empty vector result falls back to the discover set', () async {
+      const query = 'surprise me';
+      final client = _FakeClient(vector: [])
+        ..discoverRows = [
+          _sql('Top pick', score: 9),
+          _sql('Second pick', score: 5),
+        ];
+      final res = await RagRetrievalService(client)
+          .search(query, classifier.classify(query), useVector: true, now: now);
+      expect(client.vectorCalls, 1);
+      expect(client.discoverCalls, 1);
+      expect(client.sqlFilterCalls, 0);
+      expect(res.discoverFallback, isTrue);
+      expect(res.usedVector, isFalse);
+      expect(names(res), ['Top pick', 'Second pick']);
+      expect(res.matches.first.matchReasons, ['unfiltered selection']);
+    });
+
+    test('the discover fallback is capped per cuisine', () async {
+      const query = 'something good';
+      final client = _FakeClient(vector: [])
+        ..discoverRows = [
+          for (var i = 0; i < 8; i++) _sql('Italian $i', cuisine: 'Italian'),
+          _sql('Tacos', cuisine: 'Mexican'),
+        ];
+      final res = await RagRetrievalService(client)
+          .search(query, classifier.classify(query), useVector: true, now: now);
+      expect(res.matches, hasLength(4));
+    });
+
+    test('vector results are kept and discover is not called', () async {
+      const query = 'surprise me';
+      final client = _FakeClient(vector: [walkinResult('Vec hit', score: 0.8)])
+        ..discoverRows = [_sql('Top pick')];
+      final res = await RagRetrievalService(client)
+          .search(query, classifier.classify(query), useVector: true, now: now);
+      expect(client.discoverCalls, 0);
+      expect(res.discoverFallback, isFalse);
+      expect(res.usedVector, isTrue);
+      expect(names(res), ['Vec hit']);
+    });
+
+    test('empty vector and empty discover returns an empty response', () async {
+      const query = 'something good';
+      final client = _FakeClient(vector: []);
+      final res = await RagRetrievalService(client)
+          .search(query, classifier.classify(query), useVector: true, now: now);
+      expect(client.discoverCalls, 1);
+      expect(res.discoverFallback, isTrue);
+      expect(res.matches, isEmpty);
+    });
+
+    test('empty vector and a failed discover throws so the UI can say so', () async {
+      const query = 'something good';
+      final client = _FakeClient(vector: [])..discoverFails = true;
+      await expectLater(
+        RagRetrievalService(client)
+            .search(query, classifier.classify(query), useVector: true),
+        throwsA(isA<WalkinSearchException>()),
+      );
+    });
+
+    test('a failed vector call still uses the existing fallback, once', () async {
+      const query = 'surprise me';
+      final client = _FakeClient()..discoverRows = [_sql('Top pick')];
+      final res = await RagRetrievalService(client)
+          .search(query, classifier.classify(query), useVector: true, now: now);
+      expect(client.discoverCalls, 1);
+      expect(res.vectorFellBack, isTrue);
+      expect(res.discoverFallback, isFalse);
+      expect(names(res), ['Top pick']);
+    });
+
+    test('without a key the vector layer is never called', () async {
+      const query = 'surprise me';
+      final client = _FakeClient(vector: [])..discoverRows = [_sql('Top pick')];
+      final res = await RagRetrievalService(client)
+          .search(query, classifier.classify(query), useVector: false, now: now);
+      expect(client.vectorCalls, 0);
+      expect(res.discoverFallback, isFalse);
+      expect(names(res), ['Top pick']);
+    });
+  });
+
+  group('mappable queries do not take the unmappable fallback', () {
+    test('an empty vector result stays empty for a vibe query', () async {
+      const query = "it's raining out, what should I make";
+      final client = _FakeClient(vector: [])
+        ..discoverRows = [_sql('Top pick')];
+      final res = await RagRetrievalService(client)
+          .search(query, classifier.classify(query), useVector: true, now: now);
+      expect(classifier.classify(query).isUnmappable, isFalse);
+      expect(client.vectorCalls, 1);
+      expect(client.discoverCalls, 0);
+      expect(client.sqlFilterCalls, 0);
+      expect(res.discoverFallback, isFalse);
+      expect(res.matches, isEmpty);
+    });
+
+    test('an empty vector result stays empty for a gated query', () async {
+      const query = 'what should I have for lunch?';
+      final client = _FakeClient(vector: [])
+        ..structured = []
+        ..discoverRows = [_sql('Top pick')];
+      final res = await RagRetrievalService(client)
+          .search(query, classifier.classify(query), useVector: true, now: now);
+      expect(client.discoverCalls, 0);
+      expect(res.discoverFallback, isFalse);
+      expect(res.matches, isEmpty);
     });
   });
 

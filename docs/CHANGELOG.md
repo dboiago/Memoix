@@ -11,6 +11,7 @@
 ### Changed
 - Walk-in omnibar: "I don't feel like Asian" style aversions are recognised; a region excludes every cuisine in it on both the SQL and vector paths
 - Walk-in omnibar: a failed vector call falls back to SQL; a failed SQL call shows the standard snackbar
+- Walk-in omnibar: with an agent key, a query the classifier cannot map (for example "surprise me") now tries vector first and falls back to the `sqlDiscover` set when vector returns nothing; if the discover set is also empty, the standard snackbar says so instead of hiding the panel. This supersedes the v2.1.0 routing for these queries, which sent them straight to `sqlDiscover`. Queries with something to map, and all queries without a key, are unchanged
 - Supabase: `search_walkin_sql_filter` takes `p_exclude_cuisines text[]` and no longer hard-filters long projects (it ranks them); both Walk-in SQL functions return `last_cooked_at`. Re-run both scripts in `supabase/`
 
 ## Memoix - v2.1.0+12 - 2026-06-02

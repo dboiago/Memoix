@@ -20,10 +20,15 @@ class WalkinSearchResponse {
   /// served from the structured (SQL) layer instead.
   final bool vectorFellBack;
 
+  /// True when a keyed query the classifier could not map returned nothing
+  /// from vector and was answered by the discover set instead.
+  final bool discoverFallback;
+
   const WalkinSearchResponse({
     required this.matches,
     this.usedVector = false,
     this.vectorFellBack = false,
+    this.discoverFallback = false,
   });
 
   static const WalkinSearchResponse empty = WalkinSearchResponse(matches: []);
@@ -115,10 +120,34 @@ class RagRetrievalService {
       if (vectorRows == null) await runStructured();
     }
 
+    // A keyed query the classifier could not map has nothing to filter on, so
+    // an empty vector result (nothing above the similarity floor) would leave
+    // the user with nothing. Only for that case, an empty result is treated
+    // like a failure and the existing discover set answers instead.
+    final discoverFallback = useVector &&
+        classification.isUnmappable &&
+        vectorRows != null &&
+        vectorRows!.isEmpty;
+    if (discoverFallback) await runStructured();
+
     final vector = vectorRows;
     final structured = structuredRows;
     if (vector == null && structured == null) {
       throw WalkinSearchException(structuredError ?? vectorError ?? 'no result');
+    }
+
+    if (discoverFallback) {
+      if (structured == null) {
+        throw WalkinSearchException(structuredError ?? 'discover unavailable');
+      }
+      return WalkinSearchResponse(
+        matches: WalkinRanker.capPerCuisine(
+          structured.map(WalkinMatch.unranked).toList(),
+          WalkinRanker.defaultMaxPerCuisine,
+          limit: limit,
+        ),
+        discoverFallback: true,
+      );
     }
 
     final merged = _merge(structured ?? const [], vector ?? const [], classification);
