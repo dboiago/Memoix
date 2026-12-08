@@ -1,9 +1,14 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/widgets/memoix_snackbar.dart';
+import '../ai_models_provider.dart';
 import '../ai_settings_provider.dart';
 import '../../import/ai/ai_provider.dart';
+import '../ai_provider_config.dart';
+import '../services/ai_model_catalog.dart';';
 import '../ai_provider_config.dart';
 
 class AgentsSettingsScreen extends ConsumerWidget {
@@ -66,6 +71,7 @@ class AgentsSettingsScreen extends ConsumerWidget {
                   notifier.setProviderEnabled(provider, enabled),
               onEditKey: () => _editApiKey(
                 context,
+                ref,
                 provider,
                 settings.configFor(provider),
                 notifier,
@@ -146,6 +152,7 @@ class AgentsSettingsScreen extends ConsumerWidget {
 
   Future<void> _editApiKey(
     BuildContext context,
+    WidgetRef ref,
     AiProvider provider,
     AiProviderConfig config,
     AiSettingsNotifier notifier,
@@ -200,11 +207,15 @@ class AgentsSettingsScreen extends ConsumerWidget {
       if (key.isNotEmpty) {
         await notifier.setApiKey(provider, key);
         MemoixSnackBar.showSuccess('API key saved');
+        // Fetch the live model list with the new key; not awaited so the
+        // screen stays responsive offline.
+        unawaited(ref.read(aiModelsProvider.notifier).onKeySaved(provider));
       } else if (!config.hasKeyStored) {
         MemoixSnackBar.show('No key entered');
       }
     } else if (result == 'remove') {
       await notifier.clearApiKey(provider);
+      unawaited(ref.read(aiModelsProvider.notifier).onKeyRemoved(provider));
       MemoixSnackBar.show('API key removed');
     }
   }
@@ -278,7 +289,7 @@ class _SectionHeader extends StatelessWidget {
 /// Dropdown for selecting a model within a provider.
 ///
 /// Displayed directly below the provider tile when a key is stored.
-class _ModelSelector extends StatelessWidget {
+class _ModelSelector extends ConsumerStatefulWidget {
   final AiProvider provider;
   final AiProviderConfig config;
   final ValueChanged<String?> onChanged;
@@ -290,41 +301,174 @@ class _ModelSelector extends StatelessWidget {
   });
 
   @override
+  ConsumerState<_ModelSelector> createState() => _ModelSelectorState();
+}
+
+class _ModelSelectorState extends ConsumerState<_ModelSelector> {
+  @override
+  void initState() {
+    super.initState();
+    // Reads the cache and refetches only when it is missing or older than
+    // 7 days.
+    Future.microtask(
+      () => ref.read(aiModelsProvider.notifier).load(widget.provider),
+    );
+  }
+
+  @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final models = aiProviderModels[provider] ?? [];
-    if (models.isEmpty) return const SizedBox.shrink();
+    final modelsState = ref.watch(aiModelsProvider)[widget.provider];
+    final list = modelsState?.list;
+    const padding = EdgeInsets.only(left: 56, right: 16, bottom: 8);
+    final mutedStyle = theme.textTheme.bodySmall?.copyWith(
+      color: theme.colorScheme.onSurfaceVariant,
+    );
 
-    final current = config.effectiveModel;
+    if (list == null) {
+      return Padding(
+        padding: padding,
+        child: Text('Loading models…', style: mutedStyle),
+      );
+    }
 
-    return Padding(
-      padding: const EdgeInsets.only(left: 56, right: 16, bottom: 8),
-      child: DropdownButtonFormField<String>(
-        initialValue: models.contains(current) ? current : models.first,
-        decoration: InputDecoration(
-          labelText: 'Model',
-          isDense: true,
-          contentPadding:
-              const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-          border: OutlineInputBorder(
-            borderRadius: BorderRadius.circular(8),
-          ),
-        ),
-        style: theme.textTheme.bodyMedium,
-        isExpanded: true,
-        items: models
-            .map((m) => DropdownMenuItem(
-                  value: m,
-                  child: Text(m, overflow: TextOverflow.ellipsis),
-                ),)
-            .toList(),
-        onChanged: (value) {
-          if (value == null) return;
-          // If the user picks the default, store null to track "default"
-          final isDefault = value == defaultModelFor(provider);
-          onChanged(isDefault ? null : value);
-        },
+    final models = list.models;
+    final loading = modelsState?.loading ?? false;
+    final selected = widget.config.selectedModel;
+    final resolution = resolveAiModel(selectedModel: selected, list: list);
+    final unavailable = resolution.selectedUnavailable;
+
+    final refreshButton = Align(
+      alignment: Alignment.centerRight,
+      child: TextButton(
+        onPressed: loading
+            ? null
+            : () => ref
+                .read(aiModelsProvider.notifier)
+                .load(widget.provider, forceRefresh: true),
+        child: const Text('Refresh models'),
       ),
     );
+
+    // No usable model (e.g. OpenAI offline with no cached list: the fallback
+    // list is empty because every hardcoded OpenAI id was a reasoning model).
+    if (models.isEmpty) {
+      return Padding(
+        padding: padding,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              loading
+                  ? 'Refreshing models…'
+                  : 'No usable model available. Refresh to load the live '
+                      'list from the provider.',
+              style: mutedStyle,
+            ),
+            if (unavailable)
+              Text(
+                '"$selected" cannot be used. Pick a replacement once the '
+                'list loads.',
+                style:
+                    mutedStyle?.copyWith(color: theme.colorScheme.secondary),
+              ),
+            refreshButton,
+          ],
+        ),
+      );
+    }
+
+    final current = unavailable ? selected! : resolution.model;
+
+    // The stored choice stays selectable (and visible) even when the
+    // provider no longer lists it.
+    final items = <DropdownMenuItem<String>>[
+      for (final m in models)
+        DropdownMenuItem(
+          value: m,
+          child: Text(m, overflow: TextOverflow.ellipsis),
+        ),
+      if (!models.contains(current))
+        DropdownMenuItem(
+          value: current,
+          child: Text(
+            unavailable ? '$current (unavailable)' : current,
+            overflow: TextOverflow.ellipsis,
+            style: unavailable
+                ? TextStyle(color: theme.colorScheme.secondary)
+                : null,
+          ),
+        ),
+    ];
+
+    final status = <String>[
+      if (loading)
+        'Refreshing models…'
+      else
+        switch (list.source) {
+          AiModelListSource.live => 'Live list from the provider.',
+          AiModelListSource.cached =>
+            'Cached list from ${_formatDate(list.fetchedAt!)}.',
+          AiModelListSource.fallback =>
+            'Fallback list, not a live list from the provider.',
+        },
+      if (!loading && list.failure != null)
+        switch (list.failure!) {
+          AiModelFetchFailure.invalidKey =>
+            'The provider rejected this key. Replace it to load the live list.',
+          AiModelFetchFailure.network =>
+            'Could not reach the provider to refresh.',
+          AiModelFetchFailure.other => 'Could not refresh the live list.',
+        },
+    ];
+
+    return Padding(
+      padding: padding,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          DropdownButtonFormField<String>(
+            key: ValueKey(
+              '${widget.provider.name}|${list.source.name}|${models.length}|'
+              '$current|$unavailable',
+            ),
+            initialValue: current,
+            decoration: InputDecoration(
+              labelText: 'Model',
+              isDense: true,
+              contentPadding:
+                  const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+              border: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(8),
+              ),
+            ),
+            style: theme.textTheme.bodyMedium,
+            isExpanded: true,
+            items: items,
+            onChanged: (value) {
+              if (value == null) return;
+              // If the user picks the default, store null to track "default"
+              widget.onChanged(value == models.first ? null : value);
+            },
+          ),
+          const SizedBox(height: 4),
+          Text(status.join(' '), style: mutedStyle),
+          if (unavailable)
+            Text(
+              '"$selected" is not offered for your key, or does not support '
+              'temperature 0. Calls use ${resolution.model} until you pick a '
+              'replacement.',
+              style: mutedStyle?.copyWith(color: theme.colorScheme.secondary),
+            ),
+          refreshButton,
+        ],
+      ),
+    );
+  }
+
+  static String _formatDate(DateTime date) {
+    final d = date.toLocal();
+    String two(int n) => n.toString().padLeft(2, '0');
+    return '${d.year}-${two(d.month)}-${two(d.day)}';
   }
 }

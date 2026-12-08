@@ -2,11 +2,13 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../ai_provider_config.dart';
 import '../ai_settings.dart';
 import '../ai_settings_provider.dart';
+import '../ai_models_provider.dart';
 import '../models/ai_response.dart';
 import '../../import/ai/ai_provider.dart';
 import '../../import/ai/ai_recipe_importer.dart';
@@ -15,6 +17,7 @@ import '../../import/ai/openai_client.dart';
 import '../../import/ai/claude_client.dart';
 import '../../import/ai/gemini_client.dart';
 import 'ai_key_storage.dart';
+import 'ai_model_catalog.dart';
 import 'ai_service.dart';
 
 /// Timeout for a single AI request.
@@ -27,8 +30,26 @@ const _requestTimeout = Duration(seconds: 60);
 /// * Maps all failure modes to [AiResponse.error].
 class MemoixAiService implements AiService {
   final AiSettings _settings;
+  final AiModelCatalog _catalog;
 
-  MemoixAiService(this._settings);
+  MemoixAiService(this._settings, {AiModelCatalog? catalog})
+      : _catalog = catalog ?? AiModelCatalog();
+
+  /// The model sent to [provider]: the stored choice when the provider still
+  /// offers it, otherwise the first model of the live / cached list.
+  ///
+  /// A stored choice that is no longer offered, or that rejects temperature 0
+  /// (an OpenAI reasoning model), is left untouched in settings; the
+  /// Settings → Agents dropdown flags it so the user can pick another. With
+  /// only the hardcoded fallback list available any other stored choice is
+  /// used as-is. The clients have no default model of their own. Returns an
+  /// empty string when no usable model exists for the provider.
+  Future<String> effectiveModel(AiProvider provider) async {
+    final selected = _settings.configFor(provider).selectedModel;
+    if (provider == AiProvider.memoix) return selected ?? '';
+    final list = await _catalog.load(provider);
+    return resolveAiModel(selectedModel: selected, list: list).model;
+  }
 
   @override
   Future<AiResponse> sendMessage(AiRequest request) async {
@@ -73,7 +94,14 @@ class MemoixAiService implements AiService {
 
     try {
       final systemPrompt = request.systemPrompt ?? AiRecipeImporter.buildSystemPrompt();
-      final model = _settings.configFor(provider).effectiveModel;
+      final model = await effectiveModel(provider);
+      if (model.isEmpty && provider != AiProvider.memoix) {
+        return AiResponse.error(
+          'No usable model is available for ${_providerLabel(provider)}. '
+          'Open Settings → Agents and refresh the model list.',
+          AiErrorType.unknown,
+        );
+      }
 
       final temperature = request.temperature ?? 0.0;
       final Map<String, dynamic> json;
@@ -132,7 +160,7 @@ class MemoixAiService implements AiService {
         AiErrorType.noInternet,
       );
     } on Exception catch (e) {
-      return _classifyError(e, provider);
+      return classifyError(e, provider);
     }
   }
 
@@ -183,7 +211,8 @@ class MemoixAiService implements AiService {
   }
 
   /// Turn an opaque [Exception] from a client into a typed [AiResponse].
-  AiResponse _classifyError(Exception e, AiProvider provider) {
+  @visibleForTesting
+  AiResponse classifyError(Exception e, AiProvider provider) {
     final raw = e.toString();
     final msg = raw.toLowerCase();
     final label = _providerLabel(provider);
@@ -210,6 +239,20 @@ class MemoixAiService implements AiService {
       return AiResponse.error(
         'Access denied by $label. '
         'Your key may lack the required permissions.',
+        AiErrorType.invalidToken,
+        rawError: rawForClipboard,
+      );
+    }
+    // A 400 that names temperature (or an unsupported parameter / value) means
+    // the model rejects temperature 0, e.g. an OpenAI reasoning model that
+    // slipped past the model-list filter. Memoix deliberately never retries
+    // with another temperature, so point the user at the model picker.
+    if ((msg.contains('400') || msg.contains('invalid_argument')) &&
+        RegExp(r'temperature|unsupported[ _]parameter|unsupported[ _]value')
+            .hasMatch(msg)) {
+      return AiResponse.error(
+        'This model does not support temperature 0. '
+        'Choose a non-reasoning model in Settings → Agents.',
         AiErrorType.invalidToken,
         rawError: rawForClipboard,
       );
@@ -312,5 +355,5 @@ class MemoixAiService implements AiService {
 /// Riverpod provider for the AI service, rebuilt whenever settings change.
 final aiServiceProvider = Provider<AiService>((ref) {
   final settings = ref.watch(aiSettingsProvider);
-  return MemoixAiService(settings);
+  return MemoixAiService(settings, catalog: ref.watch(aiModelCatalogProvider));
 });

@@ -12,7 +12,7 @@ class ClaudeClient {
   final String apiKey;
   final String model;
 
-  ClaudeClient(this.apiKey, {this.model = 'claude-sonnet-4-20250514'});
+  ClaudeClient(this.apiKey, {required this.model});
 
   Future<Map<String, dynamic>> analyzeRecipe({
     required String systemPrompt,

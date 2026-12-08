@@ -13,7 +13,7 @@ class OpenAiClient {
   final String apiKey;
   final String model;
 
-  OpenAiClient(this.apiKey, {this.model = 'gpt-5.5'});
+  OpenAiClient(this.apiKey, {required this.model});
 
   Future<Map<String, dynamic>> analyzeRecipe({
     required String systemPrompt,

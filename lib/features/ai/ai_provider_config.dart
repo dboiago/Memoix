@@ -12,9 +12,10 @@ class AiProviderConfig {
   final bool enabled;
   final DateTime? validatedAt;
 
-  /// User-selected model ID (e.g. 'gpt-4.1', 'claude-sonnet-4-20250514').
+  /// User-selected model ID as returned by the provider's model list.
   ///
-  /// When `null` the default for the provider is used.
+  /// When `null` the first model of the live list is used. The model actually
+  /// sent to the provider is resolved by `MemoixAiService.effectiveModel`.
   final String? selectedModel;
 
   const AiProviderConfig({
@@ -27,10 +28,6 @@ class AiProviderConfig {
 
   bool get isConfigured => hasKeyStored;
   bool get isActive => enabled && isConfigured;
-
-  /// Resolves the model to use — selected choice or provider default.
-  String get effectiveModel =>
-      selectedModel ?? defaultModelFor(provider);
 
   AiProviderConfig copyWith({
     bool? hasKeyStored,

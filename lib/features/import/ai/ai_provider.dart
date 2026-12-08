@@ -5,18 +5,22 @@ enum AiProvider {
   gemini,
 }
 
-/// Available models per provider.
+/// OFFLINE FALLBACK ONLY — not a source of truth for available models.
 ///
-/// Models are ordered from most capable / recommended to least.
-/// The first entry in each list is the default.
+/// The live model list is fetched from each provider with the user's own key
+/// (see `AiModelCatalog`). This list is used only when that fetch fails and
+/// there is no cached live list. It is the only place model ids may be
+/// hardcoded, and any UI showing it must label it as a fallback.
+///
+/// Models are ordered from most capable / recommended to least, and the order
+/// is also the tiebreak when sorting live results.
 const Map<AiProvider, List<String>> aiProviderModels = {
   AiProvider.memoix: [],
-  AiProvider.openai: [
-    'gpt-5.5',
-    'gpt-5.4',
-    'gpt-5.4-mini',
-    'gpt-5.4-nano',
-  ],
+  // Empty on purpose. Every OpenAI id that was listed here was a GPT-5-class
+  // reasoning model, which rejects temperature 0 (Memoix always sends 0 for
+  // deterministic JSON). No non-reasoning id is hardcoded in its place, so the
+  // OpenAI "no usable model" state shows until the live list is fetched.
+  AiProvider.openai: [],
   AiProvider.claude: [
     'claude-sonnet-4-20250514',
     'claude-3-7-sonnet-20250219',
@@ -30,11 +34,3 @@ const Map<AiProvider, List<String>> aiProviderModels = {
     'gemini-2.5-pro-preview-05-06',
   ],
 };
-
-/// Returns the default model for the given provider.
-/// Returns an empty string for providers with no available models.
-String defaultModelFor(AiProvider provider) {
-  final models = aiProviderModels[provider];
-  if (models == null || models.isEmpty) return '';
-  return models.first;
-}
