@@ -31,17 +31,21 @@ const _requestTimeout = Duration(seconds: 60);
 class MemoixAiService implements AiService {
   final AiSettings _settings;
   final AiModelCatalog _catalog;
+  final Future<String?> Function(AiProvider provider) _readKey;
 
-  MemoixAiService(this._settings, {AiModelCatalog? catalog})
-      : _catalog = catalog ?? AiModelCatalog();
+  MemoixAiService(
+    this._settings, {
+    AiModelCatalog? catalog,
+    Future<String?> Function(AiProvider provider)? readKey,
+  })  : _catalog = catalog ?? AiModelCatalog(),
+        _readKey = readKey ?? AiKeyStorage.getToken;
 
   /// The model sent to [provider]: the stored choice when the provider still
   /// offers it, otherwise the first model of the live / cached list.
   ///
-  /// A stored choice that is no longer offered, or that rejects temperature 0
-  /// (an OpenAI reasoning model), is left untouched in settings; the
-  /// Settings → Agents dropdown flags it so the user can pick another. With
-  /// only the hardcoded fallback list available any other stored choice is
+  /// A stored choice that is no longer offered is left untouched in settings;
+  /// the Settings → Agents dropdown flags it so the user can pick another.
+  /// With only the hardcoded fallback list available the stored choice is
   /// used as-is. The clients have no default model of their own. Returns an
   /// empty string when no usable model exists for the provider.
   Future<String> effectiveModel(AiProvider provider) async {
@@ -81,7 +85,7 @@ class MemoixAiService implements AiService {
     if (provider == AiProvider.memoix && _settings.useMemoixHosted) {
       apiKey = '';
     } else {
-      final storedKey = await AiKeyStorage.getToken(provider);
+      final storedKey = await _readKey(provider);
       if (storedKey == null || storedKey.isEmpty) {
         return AiResponse.error(
           'No API key set for ${_providerLabel(provider)}. '
@@ -92,9 +96,12 @@ class MemoixAiService implements AiService {
       apiKey = storedKey;
     }
 
+    var model = '';
+    var systemPrompt = '';
     try {
-      final systemPrompt = request.systemPrompt ?? AiRecipeImporter.buildSystemPrompt();
-      final model = await effectiveModel(provider);
+      systemPrompt =
+          request.systemPrompt ?? AiRecipeImporter.buildSystemPrompt();
+      model = await effectiveModel(provider);
       if (model.isEmpty && provider != AiProvider.memoix) {
         return AiResponse.error(
           'No usable model is available for ${_providerLabel(provider)}. '
@@ -104,50 +111,14 @@ class MemoixAiService implements AiService {
       }
 
       final temperature = request.temperature ?? 0.0;
-      final Map<String, dynamic> json;
-      switch (provider) {
-        case AiProvider.memoix:
-          json = await MemoixClient(apiKey, model: model)
-              .analyzeRecipe(
-                systemPrompt: systemPrompt,
-                text: request.text,
-                imageBytes: request.imageBytes,
-                temperature: temperature,
-              )
-              .timeout(_requestTimeout);
-          break;
-        case AiProvider.openai:
-          json = await OpenAiClient(apiKey, model: model)
-              .analyzeRecipe(
-                systemPrompt: systemPrompt,
-                text: request.text,
-                imageBytes: request.imageBytes,
-                temperature: temperature,
-              )
-              .timeout(_requestTimeout);
-          break;
-        case AiProvider.claude:
-          json = await ClaudeClient(apiKey, model: model)
-              .analyzeRecipe(
-                systemPrompt: systemPrompt,
-                text: request.text,
-                imageBytes: request.imageBytes,
-                temperature: temperature,
-              )
-              .timeout(_requestTimeout);
-          break;
-        case AiProvider.gemini:
-          json = await GeminiClient(apiKey, model: model)
-              .analyzeRecipe(
-                systemPrompt: systemPrompt,
-                text: request.text,
-                imageBytes: request.imageBytes,
-                temperature: temperature,
-              )
-              .timeout(_requestTimeout);
-          break;
-      }
-
+      final json = await _callProvider(
+        provider: provider,
+        apiKey: apiKey,
+        model: model,
+        systemPrompt: systemPrompt,
+        request: request,
+        temperature: temperature,
+      );
       return AiResponse.success(json);
     } on TimeoutException {
       return const AiResponse.error(
@@ -160,8 +131,114 @@ class MemoixAiService implements AiService {
         AiErrorType.noInternet,
       );
     } on Exception catch (e) {
+      // The sampling policy missed this model: it rejected `temperature`.
+      // Retry exactly once with every sampling parameter omitted, for this
+      // call only. Nothing is persisted and the stored model is untouched.
+      if (provider != AiProvider.memoix && isTemperatureRejection(e)) {
+        return _retryWithoutSampling(
+          request,
+          provider,
+          apiKey,
+          model,
+          systemPrompt,
+          e,
+        );
+      }
       return classifyError(e, provider);
     }
+  }
+
+  /// The single retry after a temperature rejection. If it also fails, the
+  /// specific temperature message is returned for the original error.
+  Future<AiResponse> _retryWithoutSampling(
+    AiRequest request,
+    AiProvider provider,
+    String apiKey,
+    String model,
+    String systemPrompt,
+    Exception original,
+  ) async {
+    try {
+      final json = await _callProvider(
+        provider: provider,
+        apiKey: apiKey,
+        model: model,
+        systemPrompt: systemPrompt,
+        request: request,
+        temperature: request.temperature ?? 0.0,
+        omitSampling: true,
+      );
+      return AiResponse.success(json);
+    } catch (_) {
+      return classifyError(original, provider);
+    }
+  }
+
+  Future<Map<String, dynamic>> _callProvider({
+    required AiProvider provider,
+    required String apiKey,
+    required String model,
+    required String systemPrompt,
+    required AiRequest request,
+    required double temperature,
+    bool omitSampling = false,
+  }) {
+    switch (provider) {
+      case AiProvider.memoix:
+        return MemoixClient(apiKey, model: model)
+            .analyzeRecipe(
+              systemPrompt: systemPrompt,
+              text: request.text,
+              imageBytes: request.imageBytes,
+              temperature: temperature,
+            )
+            .timeout(_requestTimeout);
+      case AiProvider.openai:
+        return OpenAiClient(apiKey, model: model)
+            .analyzeRecipe(
+              systemPrompt: systemPrompt,
+              text: request.text,
+              imageBytes: request.imageBytes,
+              temperature: temperature,
+              omitSampling: omitSampling,
+            )
+            .timeout(_requestTimeout);
+      case AiProvider.claude:
+        return ClaudeClient(apiKey, model: model)
+            .analyzeRecipe(
+              systemPrompt: systemPrompt,
+              text: request.text,
+              imageBytes: request.imageBytes,
+              temperature: temperature,
+              omitSampling: omitSampling,
+            )
+            .timeout(_requestTimeout);
+      case AiProvider.gemini:
+        return GeminiClient(apiKey, model: model)
+            .analyzeRecipe(
+              systemPrompt: systemPrompt,
+              text: request.text,
+              imageBytes: request.imageBytes,
+              temperature: temperature,
+              omitSampling: omitSampling,
+            )
+            .timeout(_requestTimeout);
+    }
+  }
+
+  /// Whether [e] is an HTTP 400 that rejects a sampling parameter: it names
+  /// temperature, an unsupported parameter, or an unsupported value. Other
+  /// statuses (401, 403, 404, 429, 503, ...) never qualify.
+  @visibleForTesting
+  static bool isTemperatureRejection(Object e) {
+    final msg = e.toString().toLowerCase();
+    final status = RegExp(r'error \((\d{3})\)').firstMatch(msg)?.group(1);
+    final is400 = status != null
+        ? status == '400'
+        : msg.contains('400') || msg.contains('invalid_argument');
+    return is400 &&
+        RegExp(r'temperature|unsupported[ _]parameter|unsupported[ _]value')
+            .hasMatch(msg);
   }
 
   /// Resolve which provider to use.
@@ -244,12 +321,10 @@ class MemoixAiService implements AiService {
       );
     }
     // A 400 that names temperature (or an unsupported parameter / value) means
-    // the model rejects temperature 0, e.g. an OpenAI reasoning model that
-    // slipped past the model-list filter. Memoix deliberately never retries
-    // with another temperature, so point the user at the model picker.
-    if ((msg.contains('400') || msg.contains('invalid_argument')) &&
-        RegExp(r'temperature|unsupported[ _]parameter|unsupported[ _]value')
-            .hasMatch(msg)) {
+    // the model rejected a sampling parameter. By the time it is shown here
+    // the one-time retry without sampling parameters has already failed (or
+    // the error came from a path that does not retry).
+    if (isTemperatureRejection(e)) {
       return AiResponse.error(
         'This model does not support temperature 0. '
         'Choose a non-reasoning model in Settings → Agents.',

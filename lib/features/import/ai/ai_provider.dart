@@ -16,10 +16,9 @@ enum AiProvider {
 /// is also the tiebreak when sorting live results.
 const Map<AiProvider, List<String>> aiProviderModels = {
   AiProvider.memoix: [],
-  // Empty on purpose. Every OpenAI id that was listed here was a GPT-5-class
-  // reasoning model, which rejects temperature 0 (Memoix always sends 0 for
-  // deterministic JSON). No non-reasoning id is hardcoded in its place, so the
-  // OpenAI "no usable model" state shows until the live list is fetched.
+  // Empty on purpose: no OpenAI id is hardcoded. The list comes from the live
+  // fetch, and without a live or cached list the "no usable model" state
+  // shows rather than an invented id.
   AiProvider.openai: [],
   AiProvider.claude: [
     'claude-sonnet-4-20250514',

@@ -16,8 +16,9 @@ class AiRequest {
   /// Which provider to use. `null` means auto-select.
   final AiProvider? provider;
 
-  /// Sampling temperature forwarded to the provider. `null` uses the
-  /// service default (0.0 for recipe extraction, 0.2 for reference lookups).
+  /// Sampling temperature forwarded to the provider, for models that still
+  /// accept it (see `shouldSendTemperature`). `null` uses the service default
+  /// (0.0 for recipe extraction, 0.2 for reference lookups).
   final double? temperature;
 
   /// Override the system prompt. When `null`, each feature supplies its own

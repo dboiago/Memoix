@@ -350,8 +350,8 @@ class _ModelSelectorState extends ConsumerState<_ModelSelector> {
       ),
     );
 
-    // No usable model (e.g. OpenAI offline with no cached list: the fallback
-    // list is empty because every hardcoded OpenAI id was a reasoning model).
+    // No usable model (e.g. OpenAI offline with no cached list: no OpenAI id
+    // is hardcoded, so the fallback list is empty).
     if (models.isEmpty) {
       return Padding(
         padding: padding,
@@ -365,13 +365,6 @@ class _ModelSelectorState extends ConsumerState<_ModelSelector> {
                       'list from the provider.',
               style: mutedStyle,
             ),
-            if (unavailable)
-              Text(
-                '"$selected" cannot be used. Pick a replacement once the '
-                'list loads.',
-                style:
-                    mutedStyle?.copyWith(color: theme.colorScheme.secondary),
-              ),
             refreshButton,
           ],
         ),
@@ -455,9 +448,8 @@ class _ModelSelectorState extends ConsumerState<_ModelSelector> {
           Text(status.join(' '), style: mutedStyle),
           if (unavailable)
             Text(
-              '"$selected" is not offered for your key, or does not support '
-              'temperature 0. Calls use ${resolution.model} until you pick a '
-              'replacement.',
+              '"$selected" is no longer offered for your key. Calls use '
+              '${resolution.model} until you pick a replacement.',
               style: mutedStyle?.copyWith(color: theme.colorScheme.secondary),
             ),
           refreshButton,

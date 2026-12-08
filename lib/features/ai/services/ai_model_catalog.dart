@@ -88,11 +88,8 @@ class AiModelResolution {
 /// * Stored choice present in [list]: that choice.
 /// * Stored choice missing from a live or cached [list]: first model of
 ///   [list], flagged unavailable.
-/// * Stored choice that rejects temperature 0 (see [rejectsTemperatureZero]):
-///   treated as unavailable whatever the list source, since Memoix never
-///   sends another temperature.
-/// * [list] is the offline fallback: any other stored choice is used as-is,
-///   since absence from a hardcoded list proves nothing.
+/// * [list] is the offline fallback: the stored choice is used as-is, since
+///   absence from a hardcoded list proves nothing.
 ///
 /// The returned model is empty when [list] has no usable model.
 AiModelResolution resolveAiModel({
@@ -101,9 +98,6 @@ AiModelResolution resolveAiModel({
 }) {
   final first = list.models.isEmpty ? '' : list.models.first;
   if (selectedModel == null) return AiModelResolution(first);
-  if (rejectsTemperatureZero(list.provider, selectedModel)) {
-    return AiModelResolution(first, selectedUnavailable: true);
-  }
   if (list.isFallback || list.models.contains(selectedModel)) {
     return AiModelResolution(selectedModel);
   }
@@ -114,23 +108,14 @@ AiModelResolution resolveAiModel({
 // Parsing and filtering
 // ---------------------------------------------------------------------------
 
-/// OpenAI reasoning models (o-series and GPT-5-class, including suffixed
-/// variants such as gpt-5-mini, gpt-5.1 and gpt-5-chat-latest) only accept
-/// temperature 1. Memoix always sends temperature 0 for deterministic recipe
-/// JSON and never retries with another value, so these ids are excluded.
-///
-/// /v1/models does not say which models take temperature 0, so this is
-/// decided from the id alone. Keep this a short prefix rule.
-final RegExp _openAiReasoning = RegExp(r'^(o1|o3|o4|gpt-5)');
+/// OpenAI chat-model ids: the gpt-* and o-series (o1, o3, o4, ...) families.
+/// Any future family appears without a code change. Which sampling
+/// parameters a model accepts is decided by `shouldSendTemperature`, not here.
+final RegExp _openAiChatFamily = RegExp(r'^(gpt-|o\d)');
 
-/// OpenAI families checked to accept temperature 0, a system prompt and
-/// json_object output via /v1/chat/completions. A new family (e.g. gpt-6) is
-/// not offered until it is added here after being checked, so a future
-/// reasoning family cannot slip through the prefix rule above unnoticed.
-final RegExp _openAiVerifiedFamilies = RegExp(r'^(gpt-3\.5|gpt-4)');
-
-/// Other ids that are never callable for recipe JSON work (text in, JSON out,
-/// system prompt) via chat completions.
+/// Ids that are not callable for recipe JSON work (text in, JSON out, system
+/// prompt) via /v1/chat/completions: embeddings, audio, TTS, image, realtime,
+/// search, completion-only and other non-chat models.
 final RegExp _openAiExcluded = RegExp(
   r'embed|whisper|tts|audio|realtime|image|transcribe|moderation|search|'
   r'codex|instruct|davinci|babbage|deep-research|computer-use|sora|oss|'
@@ -139,45 +124,11 @@ final RegExp _openAiExcluded = RegExp(
 
 final RegExp _claudeLegacy = RegExp(r'^claude-(instant|v1|1|2)([.-]|$)');
 
-/// Claude models that reject `temperature` with a 400 on /v1/messages.
-///
-/// Checked against Anthropic's migration guides: Claude Opus 5.5 ("Omit
-/// temperature, top_p, and top_k"), Claude Sonnet 5.5 (sampling parameters
-/// "return a 400 error") and Claude Haiku 5.5 ("Remove temperature, top_p,
-/// and top_k from your requests"). Older Sonnet, Haiku and Opus models are
-/// not listed in those guides as rejecting it and are not filtered.
-final RegExp _claudeNoTemperature = RegExp(r'^claude-(opus|sonnet|haiku)-5-5');
-
-/// Gemini: no model is filtered on temperature grounds.
-///
-/// Gemini 2.5 Flash and Pro accept temperature 0 with responseMimeType
-/// application/json. Google's Gemini 3.6 Flash / 3.5 Flash-Lite guide says
-/// temperature, top_p and top_k are deprecated and "ignored", with an HTTP 400
-/// only promised for "future model generations"; no model is documented as
-/// rejecting them today. Those models still work, though temperature 0 may
-/// not be honoured. Add a model here only with a cited API error or doc.
+/// Gemini: models that cannot produce text for this app. This is about
+/// capability (alongside the generateContent check), not about sampling.
 final RegExp _geminiExcluded = RegExp(
   r'embed|aqa|tts|image|live|audio|computer-use|robotics',
 );
-
-/// Whether [id] is known to reject the temperature 0 Memoix always sends.
-///
-/// Used to keep such models out of the selectable lists and to treat a
-/// stored choice of one as unavailable.
-bool rejectsTemperatureZero(AiProvider provider, String id) {
-  switch (provider) {
-    case AiProvider.openai:
-      return isOpenAiReasoningModel(id);
-    case AiProvider.claude:
-      return _claudeNoTemperature.hasMatch(id);
-    case AiProvider.gemini:
-    case AiProvider.memoix:
-      return false;
-  }
-}
-
-/// Whether [id] is an OpenAI reasoning model (o1 / o3 / o4 / gpt-5 prefix).
-bool isOpenAiReasoningModel(String id) => _openAiReasoning.hasMatch(id);
 
 /// Parses and filters a provider's model-list response body.
 ///
@@ -235,8 +186,8 @@ List<String> _filterOpenAi(List<Map<String, dynamic>> entries) {
   final rank = <String, num>{};
   for (final entry in entries) {
     final id = entry['id'];
-    if (id is! String || !_openAiVerifiedFamilies.hasMatch(id)) continue;
-    if (isOpenAiReasoningModel(id) || _openAiExcluded.hasMatch(id)) continue;
+    if (id is! String || !_openAiChatFamily.hasMatch(id)) continue;
+    if (_openAiExcluded.hasMatch(id)) continue;
     final created = entry['created'];
     rank[id] = created is num ? created : 0;
   }
@@ -251,7 +202,6 @@ List<String> _filterClaude(List<Map<String, dynamic>> entries) {
     final id = entry['id'];
     if (id is! String || !id.startsWith('claude-')) continue;
     if (_claudeLegacy.hasMatch(id)) continue;
-    if (rejectsTemperatureZero(AiProvider.claude, id)) continue;
     final createdAt = entry['created_at'];
     final parsed = createdAt is String ? DateTime.tryParse(createdAt) : null;
     rank[id] = parsed?.millisecondsSinceEpoch ?? 0;
@@ -472,19 +422,9 @@ class AiModelCatalog {
 
   AiModelList _fallback(AiProvider provider) => AiModelList(
         provider: provider,
-        models: List.unmodifiable(
-          (aiProviderModels[provider] ?? const <String>[])
-              .where((id) => _isCallable(provider, id)),
-        ),
+        models: List.unmodifiable(aiProviderModels[provider] ?? const []),
         source: AiModelListSource.fallback,
       );
-
-  /// Re-applies the temperature rules to stored or hardcoded ids, so a list
-  /// cached by an earlier version never offers a reasoning model.
-  static bool _isCallable(AiProvider provider, String id) {
-    if (rejectsTemperatureZero(provider, id)) return false;
-    return provider != AiProvider.openai || _openAiVerifiedFamilies.hasMatch(id);
-  }
 
   bool _isExpired(AiModelList cached) {
     final age = _now().difference(cached.fetchedAt!);
@@ -497,10 +437,7 @@ class AiModelCatalog {
     try {
       final json = jsonDecode(raw) as Map<String, dynamic>;
       final fetchedAt = DateTime.parse(json['fetchedAt'] as String);
-      final models = (json['models'] as List)
-          .cast<String>()
-          .where((id) => _isCallable(provider, id))
-          .toList();
+      final models = (json['models'] as List).cast<String>();
       if (models.isEmpty) return null;
       return AiModelList(
         provider: provider,

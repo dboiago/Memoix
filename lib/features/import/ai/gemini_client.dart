@@ -6,6 +6,8 @@ import 'dart:convert';
 import 'dart:typed_data';
 import 'package:http/http.dart' as http;
 import 'ai_http_utils.dart';
+import 'ai_provider.dart';
+import 'ai_sampling_policy.dart';
 
 class GeminiClient {
   final String apiKey;
@@ -13,11 +15,14 @@ class GeminiClient {
 
   GeminiClient(this.apiKey, {required this.model});
 
+  /// [omitSampling] drops every sampling parameter for this call only; used
+  /// for the one-time retry after a provider rejects `temperature`.
   Future<Map<String, dynamic>> analyzeRecipe({
     required String systemPrompt,
     String? text,
     Uint8List? imageBytes,
     double temperature = 0.0,
+    bool omitSampling = false,
   }) async {
     final parts = <Map<String, dynamic>>[];
 
@@ -59,7 +64,9 @@ class GeminiClient {
           }
         ],
         'generationConfig': {
-          'temperature': temperature,
+          if (!omitSampling &&
+              shouldSendTemperature(AiProvider.gemini, model))
+            'temperature': temperature,
           'responseMimeType': 'application/json',
         },
       });

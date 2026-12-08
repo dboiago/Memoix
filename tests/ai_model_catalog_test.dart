@@ -6,9 +6,12 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:memoix/features/ai/ai_provider_config.dart';
 import 'package:memoix/features/ai/ai_settings.dart';
+import 'package:memoix/features/ai/models/ai_response.dart';
 import 'package:memoix/features/ai/services/ai_model_catalog.dart';
+import 'package:memoix/features/ai/services/ai_service.dart';
 import 'package:memoix/features/ai/services/memoix_ai_service.dart';
 import 'package:memoix/features/import/ai/ai_provider.dart';
+import 'package:memoix/features/import/ai/ai_sampling_policy.dart';
 import 'package:memoix/features/import/ai/claude_client.dart';
 import 'package:memoix/features/import/ai/gemini_client.dart';
 import 'package:memoix/features/import/ai/openai_client.dart';
@@ -18,24 +21,19 @@ const _jsonHeaders = {'content-type': 'application/json; charset=utf-8'};
 
 String _openAiBody() => jsonEncode({
       'data': [
+        {'id': 'gpt-6', 'created': 900},
+        {'id': 'gpt-5.5', 'created': 800},
+        {'id': 'gpt-5-mini', 'created': 700},
+        {'id': 'gpt-5-chat-latest', 'created': 650},
+        {'id': 'o4-mini', 'created': 600},
+        {'id': 'o3-mini', 'created': 500},
+        {'id': 'o1', 'created': 400},
+        {'id': 'gpt-4o', 'created': 300},
         {'id': 'gpt-4.1', 'created': 200},
         {'id': 'gpt-4.1-mini', 'created': 200},
-        {'id': 'gpt-4o', 'created': 300},
         {'id': 'gpt-3.5-turbo', 'created': 100},
-        // Reasoning models: only accept temperature 1.
-        {'id': 'o1', 'created': 500},
-        {'id': 'o1-mini', 'created': 500},
-        {'id': 'o3-mini', 'created': 500},
-        {'id': 'o4-mini', 'created': 500},
-        {'id': 'gpt-5', 'created': 500},
-        {'id': 'gpt-5-mini', 'created': 500},
-        {'id': 'gpt-5-nano', 'created': 500},
-        {'id': 'gpt-5-chat-latest', 'created': 500},
-        {'id': 'gpt-5.1', 'created': 500},
-        {'id': 'gpt-5.4-mini', 'created': 500},
-        {'id': 'gpt-5.5', 'created': 500},
-        // A future family is not offered until it has been checked.
-        {'id': 'gpt-6', 'created': 600},
+        {'id': 'o1-pro', 'created': 950},
+        {'id': 'o3-deep-research', 'created': 950},
         {'id': 'text-embedding-3-small', 'created': 400},
         {'id': 'whisper-1', 'created': 400},
         {'id': 'tts-1', 'created': 400},
@@ -124,6 +122,58 @@ http.Client _liveClient(AiProvider provider, {List<http.BaseRequest>? seen}) {
 http.Client _failingClient(Object error) =>
     MockClient((_) async => throw error);
 
+/// Runs one successful call through each client with the given model ids and
+/// records each request body.
+Future<void> _runClients(
+  Map<String, Map<String, dynamic>> bodies,
+  Map<String, String> models,
+) async {
+  const inner = '{"a":1}';
+
+  http.Client server(String name, Object okBody) {
+    return MockClient((request) async {
+      bodies[name] = jsonDecode(request.body) as Map<String, dynamic>;
+      return http.Response(jsonEncode(okBody), 200, headers: _jsonHeaders);
+    });
+  }
+
+  await http.runWithClient(
+    () => OpenAiClient('k', model: models['openai']!)
+        .analyzeRecipe(systemPrompt: 's', text: 't'),
+    () => server('openai', {
+      'choices': [
+        {
+          'message': {'content': inner},
+        },
+      ],
+    }),
+  );
+  await http.runWithClient(
+    () => ClaudeClient('k', model: models['claude']!)
+        .analyzeRecipe(systemPrompt: 's', text: 't'),
+    () => server('claude', {
+      'content': [
+        {'text': inner},
+      ],
+    }),
+  );
+  await http.runWithClient(
+    () => GeminiClient('k', model: models['gemini']!)
+        .analyzeRecipe(systemPrompt: 's', text: 't'),
+    () => server('gemini', {
+      'candidates': [
+        {
+          'content': {
+            'parts': [
+              {'text': inner},
+            ],
+          },
+        },
+      ],
+    }),
+  );
+}
+
 AiModelCatalog _catalog(
   http.Client Function() client, {
   DateTime Function()? now,
@@ -139,34 +189,26 @@ void main() {
   setUp(() => SharedPreferences.setMockInitialValues({}));
 
   group('filtering', () {
-    test('OpenAI keeps non-reasoning chat models, newest first', () {
-      // Reasoning ids (o-series, gpt-5*) and the unchecked gpt-6 are dropped;
-      // ties on `created` fall back to id order (the OpenAI fallback is empty).
+    test('OpenAI shows every chat family, reasoning ones included', () {
+      // Newest first; embeddings, audio, TTS, image, realtime, fine-tune and
+      // completion-only ids are dropped. Nothing is dropped on sampling
+      // grounds, and gpt-6 appears with no code change.
       expect(
         parseLiveModels(AiProvider.openai, _openAiBody()),
-        ['gpt-4o', 'gpt-4.1', 'gpt-4.1-mini', 'gpt-3.5-turbo'],
+        [
+          'gpt-6',
+          'gpt-5.5',
+          'gpt-5-mini',
+          'gpt-5-chat-latest',
+          'o4-mini',
+          'o3-mini',
+          'o1',
+          'gpt-4o',
+          'gpt-4.1',
+          'gpt-4.1-mini',
+          'gpt-3.5-turbo',
+        ],
       );
-    });
-
-    test('OpenAI reasoning prefix rule covers suffixed variants', () {
-      for (final id in [
-        'o1',
-        'o1-mini',
-        'o3',
-        'o3-mini',
-        'o4-mini',
-        'gpt-5',
-        'gpt-5-mini',
-        'gpt-5-nano',
-        'gpt-5.1',
-        'gpt-5-chat-latest',
-        'gpt-5.5',
-      ]) {
-        expect(isOpenAiReasoningModel(id), isTrue, reason: id);
-      }
-      for (final id in ['gpt-4o', 'gpt-4.1', 'gpt-4.1-mini', 'gpt-3.5-turbo']) {
-        expect(isOpenAiReasoningModel(id), isFalse, reason: id);
-      }
     });
 
     test('Claude keeps messages-API models and drops legacy ids', () {
@@ -180,39 +222,34 @@ void main() {
       );
     });
 
-    test('Claude and Gemini models are not filtered on temperature grounds '
-        'unless a provider doc says they reject it', () {
-      final claude = jsonEncode({
+    test('Claude shows 5.x models, none dropped on sampling grounds', () {
+      final body = jsonEncode({
         'data': [
-          {'type': 'model', 'id': 'claude-sonnet-4-5-20250929'},
-          {'type': 'model', 'id': 'claude-haiku-4-5-20251001'},
-          {'type': 'model', 'id': 'claude-3-7-sonnet-20250219'},
-          // Documented to reject temperature (Anthropic 5.5 migration guides).
-          {'type': 'model', 'id': 'claude-sonnet-5-5'},
-          {'type': 'model', 'id': 'claude-opus-5-5'},
-          {'type': 'model', 'id': 'claude-haiku-5-5'},
+          for (final id in [
+            'claude-sonnet-5',
+            'claude-opus-5',
+            'claude-sonnet-5-5',
+            'claude-opus-5-5',
+            'claude-haiku-5-5',
+            'claude-sonnet-4-5-20250929',
+          ])
+            {'type': 'model', 'id': id},
         ],
       });
-      expect(
-        parseLiveModels(AiProvider.claude, claude).toSet(),
-        {
-          'claude-sonnet-4-5-20250929',
-          'claude-haiku-4-5-20251001',
-          'claude-3-7-sonnet-20250219',
-        },
-      );
+      expect(parseLiveModels(AiProvider.claude, body), hasLength(6));
+    });
 
-      // Google documents temperature as ignored (not an error) for 3.x.
-      final gemini = jsonEncode({
+    test('Gemini shows 3.5+ models, none dropped on sampling grounds', () {
+      final body = jsonEncode({
         'models': [
-          _gemini('gemini-2.5-flash', ['generateContent']),
-          _gemini('gemini-2.5-pro', ['generateContent']),
           _gemini('gemini-3.6-flash', ['generateContent']),
+          _gemini('gemini-3.5-flash-lite', ['generateContent']),
+          _gemini('gemini-2.5-flash', ['generateContent']),
         ],
       });
       expect(
-        parseLiveModels(AiProvider.gemini, gemini).toSet(),
-        {'gemini-2.5-flash', 'gemini-2.5-pro', 'gemini-3.6-flash'},
+        parseLiveModels(AiProvider.gemini, body).toSet(),
+        {'gemini-3.6-flash', 'gemini-3.5-flash-lite', 'gemini-2.5-flash'},
       );
     });
 
@@ -250,34 +287,14 @@ void main() {
       expect(resolution.selectedUnavailable, isTrue);
     });
 
-    test('a stored reasoning model is unavailable and falls back', () {
-      for (final id in ['gpt-5-mini', 'o3-mini', 'gpt-5.5']) {
-        final resolution = resolveAiModel(selectedModel: id, list: live);
-        expect(resolution.model, 'gpt-4o', reason: id);
-        expect(resolution.selectedUnavailable, isTrue, reason: id);
-      }
-
-      // Also when only a fallback list is available.
-      const fallback = AiModelList(
-        provider: AiProvider.openai,
-        models: ['gpt-4o'],
-        source: AiModelListSource.fallback,
-      );
-      final resolution =
-          resolveAiModel(selectedModel: 'gpt-5-nano', list: fallback);
-      expect(resolution.model, 'gpt-4o');
-      expect(resolution.selectedUnavailable, isTrue);
-    });
-
-    test('a stored reasoning model with no usable model resolves to empty', () {
+    test('with no usable model the resolved model is empty', () {
       const empty = AiModelList(
         provider: AiProvider.openai,
         models: [],
         source: AiModelListSource.fallback,
       );
-      final resolution = resolveAiModel(selectedModel: 'o1', list: empty);
+      final resolution = resolveAiModel(selectedModel: null, list: empty);
       expect(resolution.model, isEmpty);
-      expect(resolution.selectedUnavailable, isTrue);
     });
 
     test('a listed selection is used as-is', () {
@@ -290,8 +307,7 @@ void main() {
       expect(resolveAiModel(selectedModel: null, list: live).model, 'gpt-4o');
     });
 
-    test('the fallback list never marks a non-reasoning selection unavailable',
-        () {
+    test('the fallback list never marks a selection unavailable', () {
       final fallback = AiModelList(
         provider: AiProvider.openai,
         models: aiProviderModels[AiProvider.openai]!,
@@ -305,28 +321,284 @@ void main() {
 
     test('MemoixAiService sends the first live model and keeps the choice',
         () async {
-      for (final stored in ['gpt-retired', 'gpt-5.1']) {
-        final config = AiProviderConfig(
-          provider: AiProvider.openai,
-          hasKeyStored: true,
-          enabled: true,
-          selectedModel: stored,
-        );
-        final service = MemoixAiService(
-          AiSettings(providers: {AiProvider.openai: config}),
-          catalog: _catalog(() => _liveClient(AiProvider.openai)),
-        );
+      const config = AiProviderConfig(
+        provider: AiProvider.openai,
+        hasKeyStored: true,
+        enabled: true,
+        selectedModel: 'gpt-retired',
+      );
+      final service = MemoixAiService(
+        const AiSettings(providers: {AiProvider.openai: config}),
+        catalog: _catalog(() => _liveClient(AiProvider.openai)),
+      );
 
-        expect(await service.effectiveModel(AiProvider.openai), 'gpt-4o');
-        expect(config.selectedModel, stored);
-      }
+      expect(await service.effectiveModel(AiProvider.openai), 'gpt-6');
+      expect(config.selectedModel, 'gpt-retired');
     });
   });
 
-  group('temperature', () {
-    test('the OpenAI fallback list holds no reasoning model', () {
-      final fallback = aiProviderModels[AiProvider.openai]!;
-      expect(fallback.where(isOpenAiReasoningModel), isEmpty);
+  group('sampling policy', () {
+    test('OpenAI omits temperature for o-series and GPT-5 / GPT-6 variants',
+        () {
+      for (final id in [
+        'o1',
+        'o1-mini',
+        'o3',
+        'o3-mini',
+        'o4-mini',
+        'gpt-5',
+        'gpt-5-mini',
+        'gpt-5-nano',
+        'gpt-5.1',
+        'gpt-5.5',
+        'gpt-5-chat-latest',
+        'gpt-6',
+        'gpt-6-mini',
+      ]) {
+        expect(shouldSendTemperature(AiProvider.openai, id), isFalse,
+            reason: id);
+      }
+      for (final id in ['gpt-4o', 'gpt-4.1', 'gpt-4.1-mini', 'gpt-3.5-turbo']) {
+        expect(shouldSendTemperature(AiProvider.openai, id), isTrue,
+            reason: id);
+      }
+    });
+
+    test('Claude omits temperature from 4.7 on, parsed from the id', () {
+      for (final id in [
+        'claude-opus-4-7',
+        'claude-opus-4-8',
+        'claude-sonnet-4.7',
+        'claude-sonnet-5',
+        'claude-opus-5',
+        'claude-sonnet-5-5',
+        'claude-opus-5-5',
+        'claude-haiku-5-5',
+        'claude-sonnet-5-20261001',
+        'claude-sonnet-6',
+      ]) {
+        expect(shouldSendTemperature(AiProvider.claude, id), isFalse,
+            reason: id);
+      }
+      for (final id in [
+        'claude-sonnet-4-20250514', // dated id: 4.0, not minor 20250514
+        'claude-opus-4-1-20250805',
+        'claude-sonnet-4-5-20250929',
+        'claude-haiku-4-5-20251001',
+        'claude-opus-4-6',
+        'claude-3-7-sonnet-20250219',
+        'claude-3-5-haiku-20241022',
+      ]) {
+        expect(shouldSendTemperature(AiProvider.claude, id), isTrue,
+            reason: id);
+      }
+    });
+
+    test('Gemini omits temperature from 3.5 on', () {
+      for (final id in [
+        'gemini-3.5-flash-lite',
+        'gemini-3.6-flash',
+        'gemini-3.8-flash',
+        'gemini-4-pro',
+        'gemini-4.0-flash',
+      ]) {
+        expect(shouldSendTemperature(AiProvider.gemini, id), isFalse,
+            reason: id);
+      }
+      for (final id in [
+        'gemini-3-pro-preview',
+        'gemini-3.1-pro',
+        'gemini-2.5-flash',
+        'gemini-2.5-pro',
+        'gemini-2.0-flash',
+      ]) {
+        expect(shouldSendTemperature(AiProvider.gemini, id), isTrue,
+            reason: id);
+      }
+    });
+
+    test('Memoix hosted is unchanged', () {
+      expect(shouldSendTemperature(AiProvider.memoix, 'anything'), isTrue);
+    });
+
+    test('clients omit the field when the policy says so, and keep the rest',
+        () async {
+      final bodies = <String, Map<String, dynamic>>{};
+      await _runClients(bodies, {
+        'openai': 'gpt-5-mini',
+        'claude': 'claude-sonnet-5-5',
+        'gemini': 'gemini-3.6-flash',
+      });
+
+      expect(bodies['openai']!.containsKey('temperature'), isFalse);
+      expect(bodies['openai']!['response_format'], {'type': 'json_object'});
+      expect(bodies['claude']!.containsKey('temperature'), isFalse);
+      expect(bodies['claude']!['system'], 's');
+      final geminiConfig =
+          bodies['gemini']!['generationConfig'] as Map<String, dynamic>;
+      expect(geminiConfig.containsKey('temperature'), isFalse);
+      expect(geminiConfig['responseMimeType'], 'application/json');
+      // Nothing else sampling-related is added.
+      for (final body in [
+        bodies['openai']!,
+        bodies['claude']!,
+        geminiConfig,
+      ]) {
+        expect(body.keys, isNot(contains('top_p')));
+        expect(body.keys, isNot(contains('top_k')));
+        expect(body.keys, isNot(contains('topP')));
+        expect(body.keys, isNot(contains('topK')));
+      }
+    });
+
+    test('older models still send temperature 0', () async {
+      final bodies = <String, Map<String, dynamic>>{};
+      await _runClients(bodies, {
+        'openai': 'gpt-4.1',
+        'claude': 'claude-3-5-haiku-20241022',
+        'gemini': 'gemini-2.5-flash',
+      });
+
+      expect(bodies['openai']!['temperature'], 0);
+      expect(bodies['claude']!['temperature'], 0);
+      expect(bodies['gemini']!['generationConfig']['temperature'], 0);
+    });
+  });
+
+  group('temperature rejection retry', () {
+    const config = AiProviderConfig(
+      provider: AiProvider.openai,
+      hasKeyStored: true,
+      enabled: true,
+      selectedModel: 'gpt-4o',
+    );
+
+    MemoixAiService service() => MemoixAiService(
+          const AiSettings(providers: {AiProvider.openai: config}),
+          catalog: _catalog(() => _liveClient(AiProvider.openai)),
+          readKey: (_) async => 'test-key',
+        );
+
+    const request = AiRequest(
+      text: 't',
+      systemPrompt: 's',
+      provider: AiProvider.openai,
+    );
+
+    final chatOk = jsonEncode({
+      'choices': [
+        {
+          'message': {'content': '{"a":1}'},
+        },
+      ],
+    });
+
+    final temperatureError = jsonEncode({
+      'error': {
+        'message': "Unsupported value: 'temperature' does not support 0 with "
+            'this model. Only the default (1) value is supported.',
+        'type': 'invalid_request_error',
+        'param': 'temperature',
+        'code': 'unsupported_value',
+      },
+    });
+
+    Future<AiResponse> send(
+      List<Map<String, dynamic>> bodies,
+      http.Response Function(Map<String, dynamic> body) respond,
+    ) {
+      return http.runWithClient(
+        () => service().sendMessage(request),
+        () => MockClient((req) async {
+          final body = jsonDecode(req.body) as Map<String, dynamic>;
+          bodies.add(body);
+          return respond(body);
+        }),
+      );
+    }
+
+    http.Response reply(int status, String body) =>
+        http.Response(body, status, headers: _jsonHeaders);
+
+    test('a missed model is retried once without temperature and succeeds',
+        () async {
+      final bodies = <Map<String, dynamic>>[];
+      final response = await send(
+        bodies,
+        (body) => body.containsKey('temperature')
+            ? reply(400, temperatureError)
+            : reply(200, chatOk),
+      );
+
+      expect(response.isSuccess, isTrue);
+      expect(bodies, hasLength(2));
+      expect(bodies[0]['temperature'], 0);
+      expect(bodies[1].containsKey('temperature'), isFalse);
+      expect(bodies[1]['response_format'], {'type': 'json_object'});
+      // Nothing persisted: the stored model is untouched.
+      expect(config.selectedModel, 'gpt-4o');
+    });
+
+    test('a failed retry shows the temperature message and stops at two calls',
+        () async {
+      final bodies = <Map<String, dynamic>>[];
+      final response =
+          await send(bodies, (_) => reply(400, temperatureError));
+
+      expect(bodies, hasLength(2));
+      expect(
+        response.errorMessage,
+        'This model does not support temperature 0. '
+        'Choose a non-reasoning model in Settings → Agents.',
+      );
+    });
+
+    test('other errors are never retried', () async {
+      for (final status in [401, 403, 404, 429, 503]) {
+        final bodies = <Map<String, dynamic>>[];
+        await send(
+          bodies,
+          (_) => reply(status, '{"error":{"message":"nope"}}'),
+        );
+        expect(bodies, hasLength(1), reason: '$status');
+      }
+    });
+
+    test('a non-400 is not retried even if its body mentions temperature',
+        () async {
+      final bodies = <Map<String, dynamic>>[];
+      await send(bodies, (_) => reply(429, temperatureError));
+      expect(bodies, hasLength(1));
+    });
+
+    test('a 400 that is not about sampling gets the generic message, no retry',
+        () async {
+      final bodies = <Map<String, dynamic>>[];
+      final response = await send(
+        bodies,
+        (_) => reply(400, '{"error":{"message":"Invalid request body"}}'),
+      );
+
+      expect(bodies, hasLength(1));
+      expect(response.errorMessage, startsWith('Request rejected by OpenAI'));
+    });
+
+    test('401 and 404 keep their messages', () async {
+      final unauthorized =
+          await send([], (_) => reply(401, '{"error":{"message":"bad key"}}'));
+      expect(unauthorized.errorMessage, startsWith('Invalid API key'));
+
+      final missing = await send(
+        [],
+        (_) => reply(404, '{"error":{"message":"The model does not exist"}}'),
+      );
+      expect(missing.errorMessage, startsWith('Model not available'));
+    });
+  });
+
+  group('offline fallback', () {
+    test('the OpenAI fallback list is empty (no id is invented)', () {
+      expect(aiProviderModels[AiProvider.openai], isEmpty);
     });
 
     test('OpenAI with no cache and no network has no usable model', () async {
@@ -336,133 +608,6 @@ void main() {
 
       expect(list.isFallback, isTrue);
       expect(list.models, isEmpty);
-    });
-
-    test('a list cached before the filter existed drops reasoning models',
-        () async {
-      SharedPreferences.setMockInitialValues({
-        'ai_model_cache_openai': jsonEncode({
-          'fetchedAt': DateTime.now().toUtc().toIso8601String(),
-          'models': ['gpt-5.5', 'gpt-5-mini', 'gpt-4o'],
-        }),
-      });
-
-      final list = await _catalog(
-        () => _failingClient(const SocketException('offline')),
-      ).load(AiProvider.openai);
-
-      expect(list.source, AiModelListSource.cached);
-      expect(list.models, ['gpt-4o']);
-    });
-
-    test('a temperature 400 gets the specific message, other 400s do not', () {
-      final service = MemoixAiService(const AiSettings(providers: {}));
-
-      final temperature = service.classifyError(
-        Exception(
-          'OpenAI error (400): {"error":{"message":"Unsupported value: '
-          '\'temperature\' does not support 0 with this model. Only the '
-          'default (1) value is supported.","type":"invalid_request_error",'
-          '"param":"temperature","code":"unsupported_value"}}',
-        ),
-        AiProvider.openai,
-      );
-      expect(
-        temperature.errorMessage,
-        'This model does not support temperature 0. '
-        'Choose a non-reasoning model in Settings → Agents.',
-      );
-
-      final generic = service.classifyError(
-        Exception(
-          'Gemini error (400): {"error":{"message":"API key not valid.",'
-          '"status":"INVALID_ARGUMENT"}}',
-        ),
-        AiProvider.gemini,
-      );
-      expect(generic.errorMessage, startsWith('Request rejected by Gemini'));
-
-      final notFound = service.classifyError(
-        Exception('OpenAI error (404): The model does not exist'),
-        AiProvider.openai,
-      );
-      expect(notFound.errorMessage, startsWith('Model not available'));
-    });
-
-    test('clients still send temperature 0 and do not retry a 400', () async {
-      final bodies = <String, Map<String, dynamic>>{};
-      var calls = 0;
-
-      http.Client client(String name, String okBody, {int status = 200}) {
-        return MockClient((request) async {
-          calls++;
-          bodies[name] = jsonDecode(request.body) as Map<String, dynamic>;
-          return http.Response(okBody, status, headers: _jsonHeaders);
-        });
-      }
-
-      const inner = '{"a":1}';
-      await http.runWithClient(
-        () => OpenAiClient('k', model: 'm')
-            .analyzeRecipe(systemPrompt: 's', text: 't'),
-        () => client(
-          'openai',
-          jsonEncode({
-            'choices': [
-              {
-                'message': {'content': inner},
-              },
-            ],
-          }),
-        ),
-      );
-      await http.runWithClient(
-        () => ClaudeClient('k', model: 'm')
-            .analyzeRecipe(systemPrompt: 's', text: 't'),
-        () => client(
-          'claude',
-          jsonEncode({
-            'content': [
-              {'text': inner},
-            ],
-          }),
-        ),
-      );
-      await http.runWithClient(
-        () => GeminiClient('k', model: 'm')
-            .analyzeRecipe(systemPrompt: 's', text: 't'),
-        () => client(
-          'gemini',
-          jsonEncode({
-            'candidates': [
-              {
-                'content': {
-                  'parts': [
-                    {'text': inner},
-                  ],
-                },
-              },
-            ],
-          }),
-        ),
-      );
-
-      expect(bodies['openai']!['temperature'], 0);
-      expect(bodies['claude']!['temperature'], 0);
-      expect(bodies['gemini']!['generationConfig']['temperature'], 0);
-
-      calls = 0;
-      bodies.clear();
-      await expectLater(
-        http.runWithClient(
-          () => OpenAiClient('k', model: 'm')
-              .analyzeRecipe(systemPrompt: 's', text: 't'),
-          () => client('openai', '{}', status: 400),
-        ),
-        throwsException,
-      );
-      expect(calls, 1);
-      expect(bodies['openai']!['temperature'], 0);
     });
   });
 
@@ -495,7 +640,7 @@ void main() {
           .load(AiProvider.openai);
 
       expect(list.source, AiModelListSource.live);
-      expect(list.models.first, 'gpt-4o');
+      expect(list.models.first, 'gpt-6');
       expect(list.failure, isNull);
     });
 
@@ -508,7 +653,7 @@ void main() {
       ).load(AiProvider.openai, forceRefresh: true);
 
       expect(offline.source, AiModelListSource.cached);
-      expect(offline.models.first, 'gpt-4o');
+      expect(offline.models.first, 'gpt-6');
       expect(offline.failure, AiModelFetchFailure.network);
     });
 
