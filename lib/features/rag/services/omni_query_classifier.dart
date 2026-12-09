@@ -28,7 +28,8 @@ class OmniQueryClassification {
   final String? excludeCuisine;
   /// True when the query asks for recipes the user has not made in a while
   /// ("what haven't I had in a while", "forgotten"). Distinct from
-  /// [wantsUntried]: it ranks high-cookCount, old-lastCookedAt recipes up.
+  /// [wantsUntried]: it ranks recipes the user has saved locally, cooked often
+  /// and not cooked lately, up. The history is local only; the corpus has none.
   final bool wantsForgotten;
   /// True for cozy / comfort / warm / rainy vibes. Ranks braised and slow
   /// recipes above quick, light ones. Never a hard filter.

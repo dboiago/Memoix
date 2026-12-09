@@ -1,6 +1,11 @@
--- Replaces the earlier signature (p_exclude_cuisine text, no last_cooked_at).
+-- Replaces the earlier signature (p_exclude_cuisine text) and the earlier return
+-- shape, which included last_cooked_at. Recency is personal and is not in the
+-- RAG payload, so it is neither read nor returned.
 DROP FUNCTION IF EXISTS search_walkin_sql_filter(
   text, text[], text, text, text, int, bool, int, text[], bool, text
+);
+DROP FUNCTION IF EXISTS search_walkin_sql_filter(
+  text, text[], text, text, text, int, bool, int, text[], bool, text[]
 );
 
 CREATE OR REPLACE FUNCTION search_walkin_sql_filter(
@@ -29,7 +34,6 @@ RETURNS TABLE (
   tags text[],
   is_favourite bool,
   cook_count int,
-  last_cooked_at timestamptz,
   rating int,
   similarity_score float
 )
@@ -62,7 +66,6 @@ AS $$
       COALESCE(
         (rt.payload->'recipe'->>'cookCount')::int, 0
       )                                                  AS cook_count,
-      (rt.payload->'recipe'->>'lastCookedAt')::timestamptz AS last_cooked_at,
       COALESCE(
         (rt.payload->'recipe'->>'rating')::int, 0
       )                                                  AS rating,
@@ -217,7 +220,7 @@ AS $$
   SELECT
     name, course_label, cuisine, region, "time",
     ingredient_names, domain_type, technique, difficulty,
-    tags, is_favourite, cook_count, last_cooked_at, rating, similarity_score
+    tags, is_favourite, cook_count, rating, similarity_score
   FROM candidates
   ORDER BY similarity_score DESC
   LIMIT p_match_count

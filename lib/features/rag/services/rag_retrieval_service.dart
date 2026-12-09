@@ -4,6 +4,7 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../clients/rag_retrieval_client.dart';
 import '../clients/supabase_retrieval_client.dart';
+import '../models/local_recency.dart';
 import '../models/rag_query_result.dart';
 import 'omni_query_classifier.dart';
 import 'walkin_ranker.dart';
@@ -76,6 +77,7 @@ class RagRetrievalService {
     OmniQueryClassification classification, {
     required bool useVector,
     Set<String> triedCuisines = const {},
+    Map<String, LocalRecency> localRecency = const {},
     int limit = 10,
     DateTime? now,
   }) async {
@@ -155,6 +157,7 @@ class RagRetrievalService {
       merged,
       classification,
       triedCuisines: triedCuisines,
+      localRecency: localRecency,
       now: now,
       limit: limit,
     );

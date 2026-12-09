@@ -71,7 +71,7 @@ class WalkinResultTile extends StatelessWidget {
             ),
             const SizedBox(height: 2),
             Text(
-              'Matched on: ${match.matchReasons.join(', ')}',
+              'Matched on: ${[...match.matchReasons, ...match.localReasons].join(', ')}',
               style: theme.textTheme.labelSmall?.copyWith(color: muted),
             ),
             if (reason != null) ...[

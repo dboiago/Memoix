@@ -16,6 +16,7 @@ import '../ai/services/memoix_ai_service.dart';
 import '../import/ai/walkin_reason_line_prompt.dart';
 import '../../shared/widgets/memoix_filter_chip.dart';
 import '../../shared/widgets/course_card.dart';
+import '../rag/models/local_recency.dart';
 import '../rag/models/rag_query_result.dart';
 import '../rag/services/omni_query_classifier.dart';
 import '../rag/services/rag_retrieval_service.dart';
@@ -1135,7 +1136,6 @@ void _navigateToWalkin(RagQueryResult result, VoidCallback onClose) {
     source: RecipeSource.walkin,
     isFavourite: result.isFavourite,
     cookCount: result.cookCount,
-    lastCookedAt: result.lastCookedAt,
   );
   onClose();
   Future.microtask(() {
@@ -1158,6 +1158,25 @@ Set<String> _triedCuisines(WidgetRef ref) {
   };
 }
 
+/// The user's own cooking history for saved recipes, keyed for the Walk-in
+/// ranker. Read from the local database only, and only consulted when the
+/// query asks for forgotten recipes. It is used to rank on the device and is
+/// never sent anywhere.
+Map<String, LocalRecency> _localRecency(WidgetRef ref) {
+  final recipes = ref.read(allRecipesProvider).value ?? const <Recipe>[];
+  return WalkinRanker.indexLocalRecency([
+    for (final r in recipes)
+      (
+        name: r.name,
+        course: r.course,
+        recency: LocalRecency(
+          cookCount: r.cookCount,
+          lastCookedAt: r.lastCookedAt,
+        ),
+      ),
+  ]);
+}
+
 /// Runs the blended Walk-in search. A failure of every layer shows the
 /// standard snackbar and returns an empty response instead of throwing.
 Future<WalkinSearchResponse> _runWalkinSearch(
@@ -1170,12 +1189,16 @@ Future<WalkinSearchResponse> _runWalkinSearch(
   final service = ref.read(ragRetrievalServiceProvider);
   final tried =
       classification.wantsUntried ? _triedCuisines(ref) : const <String>{};
+  final localRecency = classification.wantsForgotten
+      ? _localRecency(ref)
+      : const <String, LocalRecency>{};
   try {
     return service.search(
       query,
       classification,
       useVector: useVector,
       triedCuisines: tried,
+      localRecency: localRecency,
       limit: limit,
     );
   } catch (e) {
@@ -1795,7 +1818,7 @@ class _WalkinResultTile extends StatelessWidget {
     return WalkinResultTile(
       match: match,
       courseLabel: _courseDisplayName(result.courseLabel),
-      lastCookedLabel: _formatLastCooked(result.lastCookedAt),
+      lastCookedLabel: _formatLastCooked(match.localRecency?.lastCookedAt),
       reason: reason,
       onTap: () => _navigateToWalkin(result, onClose),
     );

@@ -1,5 +1,6 @@
 import 'dart:math' as math;
 
+import '../models/local_recency.dart';
 import '../models/rag_query_result.dart';
 import 'omni_query_classifier.dart';
 
@@ -7,16 +8,28 @@ import 'omni_query_classifier.dart';
 ///
 /// [matchReasons] is built only from fields present on the result and from the
 /// query itself. It never describes pantry state or history that was not
-/// supplied.
+/// supplied, and it never contains local cooking history, so it is safe to
+/// include in a reason-line prompt.
 class WalkinMatch {
   final RagQueryResult result;
   final double score;
   final List<String> matchReasons;
 
+  /// The user's own history for this recipe, joined on the device. Null when
+  /// the user has no matching saved recipe. LOCAL ONLY: display on screen,
+  /// never send it anywhere.
+  final LocalRecency? localRecency;
+
+  /// Reasons derived from [localRecency]. LOCAL ONLY: shown on screen, never
+  /// sent to Supabase or included in an AI prompt.
+  final List<String> localReasons;
+
   const WalkinMatch({
     required this.result,
     required this.score,
     required this.matchReasons,
+    this.localRecency,
+    this.localReasons = const [],
   });
 
   /// Wraps a result that was not ranked against a query (the unfiltered
@@ -100,10 +113,11 @@ class WalkinRanker {
   /// A long-project query ranks recipes at or above this many minutes first.
   static const int longProjectMinMinutes = 60;
 
-  /// Minimum cookCount for the forgotten signal. A low cookCount never ranks up.
+  /// Minimum local cookCount for the forgotten signal. A low cookCount never
+  /// ranks up.
   static const int forgottenMinCookCount = 3;
 
-  /// Minimum days since lastCookedAt for the forgotten signal.
+  /// Minimum days since the local lastCookedAt for the forgotten signal.
   static const int forgottenMinDays = 60;
 
   static const double _baseWeight = 4.0;
@@ -128,10 +142,16 @@ class WalkinRanker {
   /// [triedCuisines] is the lowercased set of cuisines the user has cooked,
   /// taken from local history. It is only consulted when the query signals
   /// novelty, so the user's most-cooked cuisine is never a default.
+  ///
+  /// [localRecency] is the user's own cooking history keyed by [keyOf], built
+  /// with [indexLocalRecency]. It is the only source of recency: the corpus
+  /// carries none. A result with no entry has unknown recency, scores 0 on it,
+  /// and is never dropped for it.
   static List<WalkinMatch> rank(
     List<RagQueryResult> candidates,
     OmniQueryClassification c, {
     Set<String> triedCuisines = const {},
+    Map<String, LocalRecency> localRecency = const {},
     DateTime? now,
     int limit = 10,
     int maxPerCuisine = defaultMaxPerCuisine,
@@ -154,7 +174,7 @@ class WalkinRanker {
 
     final matches = <WalkinMatch>[
       for (final r in gated)
-        _score(r, c, maxStructured, triedCuisines, clock),
+        _score(r, c, maxStructured, triedCuisines, localRecency[keyOf(r)], clock),
     ];
     matches.sort((a, b) {
       final byScore = b.score.compareTo(a.score);
@@ -195,14 +215,43 @@ class WalkinRanker {
   static String keyOf(RagQueryResult r) =>
       '${r.name.trim().toLowerCase()}|${WalkinGate.normalizeCourse(r.courseLabel)}';
 
-  /// 0..1 where 1 is a high cookCount and a long gap since lastCookedAt.
-  /// Zero when cookCount is low or lastCookedAt is unknown.
-  static double forgottenFactor(RagQueryResult r, DateTime now) {
-    final last = r.lastCookedAt;
-    if (last == null || r.cookCount < forgottenMinCookCount) return 0;
+  /// Builds the [rank] `localRecency` map from the user's saved recipes, keyed
+  /// the same way as [keyOf] (name and normalized course). Corpus results carry
+  /// no uuid, so name and course is the join key. When two saved recipes share
+  /// a key, the one cooked more often wins, then the one cooked most recently.
+  static Map<String, LocalRecency> indexLocalRecency(
+    Iterable<({String name, String course, LocalRecency recency})> saved,
+  ) {
+    final map = <String, LocalRecency>{};
+    for (final s in saved) {
+      final name = s.name.trim().toLowerCase();
+      if (name.isEmpty) continue;
+      final key = '$name|${WalkinGate.normalizeCourse(s.course)}';
+      final existing = map[key];
+      if (existing == null || _prefer(s.recency, existing)) map[key] = s.recency;
+    }
+    return map;
+  }
+
+  static bool _prefer(LocalRecency a, LocalRecency b) {
+    if (a.cookCount != b.cookCount) return a.cookCount > b.cookCount;
+    final al = a.lastCookedAt;
+    if (al == null) return false;
+    final bl = b.lastCookedAt;
+    return bl == null || al.isAfter(bl);
+  }
+
+  /// 0..1 where 1 is a high local cookCount and a long gap since the local
+  /// lastCookedAt. Zero when there is no local match, the cookCount is low, or
+  /// lastCookedAt is unknown.
+  static double forgottenFactor(LocalRecency? local, DateTime now) {
+    final last = local?.lastCookedAt;
+    if (local == null || last == null || local.cookCount < forgottenMinCookCount) {
+      return 0;
+    }
     final days = now.difference(last).inDays;
     if (days < forgottenMinDays) return 0;
-    final cookFactor = math.min(r.cookCount, 10) / 10.0;
+    final cookFactor = math.min(local.cookCount, 10) / 10.0;
     final ageFactor = math.min(days, 180) / 180.0;
     return cookFactor * ageFactor;
   }
@@ -221,6 +270,7 @@ class WalkinRanker {
     OmniQueryClassification c,
     double maxStructured,
     Set<String> triedCuisines,
+    LocalRecency? local,
     DateTime now,
   ) {
     final double base = (r.source == RagMatchSource.vector
@@ -231,6 +281,7 @@ class WalkinRanker {
         .toDouble();
     double score = base * _baseWeight;
     final reasons = <String>[];
+    final localReasons = <String>[];
 
     final mins = r.timeMinutes;
     final course = WalkinGate.normalizeCourse(r.courseLabel);
@@ -283,11 +334,11 @@ class WalkinRanker {
     }
 
     if (c.wantsForgotten) {
-      final factor = forgottenFactor(r, now);
+      final factor = forgottenFactor(local, now);
       if (factor > 0) {
         score += _forgottenWeight * factor;
-        final months = now.difference(r.lastCookedAt!).inDays ~/ 30;
-        reasons.add('cooked ${r.cookCount} times, last $months months ago');
+        final months = now.difference(local!.lastCookedAt!).inDays ~/ 30;
+        localReasons.add('cooked ${local.cookCount} times, last $months months ago');
       }
     }
 
@@ -311,8 +362,14 @@ class WalkinRanker {
     final band = r.similarityBand;
     if (band != null) reasons.add('vector match: $band');
 
-    if (reasons.isEmpty) reasons.add('general match');
+    if (reasons.isEmpty && localReasons.isEmpty) reasons.add('general match');
 
-    return WalkinMatch(result: r, score: score, matchReasons: reasons);
+    return WalkinMatch(
+      result: r,
+      score: score,
+      matchReasons: reasons,
+      localRecency: local,
+      localReasons: localReasons,
+    );
   }
 }

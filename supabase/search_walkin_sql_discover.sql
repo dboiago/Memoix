@@ -1,4 +1,5 @@
--- Replaces the earlier return shape (no last_cooked_at).
+-- Replaces the earlier return shape, which included last_cooked_at. Recency is
+-- personal and is not in the RAG payload, so it is neither read nor returned.
 DROP FUNCTION IF EXISTS search_walkin_sql_discover(int);
 
 CREATE OR REPLACE FUNCTION search_walkin_sql_discover(
@@ -17,7 +18,6 @@ RETURNS TABLE (
   tags text[],
   is_favourite bool,
   cook_count int,
-  last_cooked_at timestamptz,
   rating int,
   similarity_score float
 )
@@ -49,7 +49,6 @@ AS $$
     COALESCE(
       (rt.payload->'recipe'->>'cookCount')::int, 0
     )                                                  AS cook_count,
-    (rt.payload->'recipe'->>'lastCookedAt')::timestamptz AS last_cooked_at,
     COALESCE(
       (rt.payload->'recipe'->>'rating')::int, 0
     )                                                  AS rating,

@@ -1,4 +1,5 @@
 import 'package:flutter_test/flutter_test.dart';
+import 'package:memoix/features/rag/models/local_recency.dart';
 import 'package:memoix/features/rag/models/rag_query_result.dart';
 import 'package:memoix/features/rag/services/omni_query_classifier.dart';
 import 'package:memoix/features/rag/services/walkin_ranker.dart';
@@ -103,52 +104,135 @@ void main() {
     });
   });
 
-  group('recency signal', () {
+  group('recency signal (local only)', () {
     final old = now.subtract(const Duration(days: 200));
     final recent = now.subtract(const Duration(days: 10));
     final c = classifier.classify("what haven't I had in a while");
 
-    test('high cookCount with an old lastCookedAt ranks above low cookCount', () {
-      final out = WalkinRanker.rank([
-        walkinResult('Low cook, old', cookCount: 1, lastCookedAt: old),
-        walkinResult('High cook, recent', cookCount: 9, lastCookedAt: recent),
-        walkinResult('Never cooked'),
-        walkinResult('High cook, old', cookCount: 8, lastCookedAt: old),
-      ], c, now: now);
-      expect(out.first.result.name, 'High cook, old');
-      expect(out.first.matchReasons.join(), contains('cooked 8 times'));
+    ({String name, String course, LocalRecency recency}) saved(
+      String name, {
+      String course = 'mains',
+      int cookCount = 0,
+      DateTime? last,
+    }) =>
+        (
+          name: name,
+          course: course,
+          recency: LocalRecency(cookCount: cookCount, lastCookedAt: last),
+        );
+
+    test('a corpus result matching a local recipe cooked often and long ago ranks up', () {
+      final out = WalkinRanker.rank(
+        [
+          walkinResult('Apple tart', course: 'desserts'),
+          walkinResult('Low cook, old'),
+          walkinResult('High cook, recent'),
+          walkinResult('Zucchini bake'),
+        ],
+        c,
+        localRecency: WalkinRanker.indexLocalRecency([
+          saved('Low cook, old', cookCount: 1, last: old),
+          saved('High cook, recent', cookCount: 9, last: recent),
+          saved('Zucchini bake', cookCount: 8, last: old),
+        ]),
+        now: now,
+      );
+      expect(out.first.result.name, 'Zucchini bake');
+      expect(out.first.localRecency?.cookCount, 8);
+      expect(out.first.localReasons.join(), contains('cooked 8 times'));
       expect(
-        names(out).indexOf('High cook, old'),
-        lessThan(names(out).indexOf('Low cook, old')),
+        names(out).indexOf('Zucchini bake'),
+        lessThan(names(out).indexOf('Apple tart')),
       );
     });
 
-    test('an unknown lastCookedAt is never treated as old', () {
+    test('local reasons stay out of matchReasons, which can reach a prompt', () {
+      final out = WalkinRanker.rank(
+        [walkinResult('Zucchini bake')],
+        c,
+        localRecency: WalkinRanker.indexLocalRecency([
+          saved('Zucchini bake', cookCount: 8, last: old),
+        ]),
+        now: now,
+      );
+      expect(out.single.matchReasons.join(), isNot(contains('cooked')));
+      expect(out.single.localReasons, isNotEmpty);
+    });
+
+    test('the join matches on name and course, ignoring case and course plurals', () {
+      final out = WalkinRanker.rank(
+        [
+          walkinResult('Zucchini Bake', course: 'soup'),
+          walkinResult('Zucchini bake', course: 'desserts'),
+        ],
+        c,
+        localRecency: WalkinRanker.indexLocalRecency([
+          saved('zucchini bake', course: 'soups', cookCount: 8, last: old),
+        ]),
+        now: now,
+      );
+      final byCourse = {for (final m in out) m.result.courseLabel: m};
+      expect(byCourse['soup']!.localRecency, isNotNull);
+      expect(byCourse['desserts']!.localRecency, isNull);
+    });
+
+    test('a corpus result with no local match is kept and does not rank on recency', () {
+      final out = WalkinRanker.rank(
+        [
+          // A high corpus cookCount must not stand in for local history.
+          walkinResult('Corpus favourite', cookCount: 10),
+          walkinResult('Other corpus recipe'),
+        ],
+        c,
+        now: now,
+      );
+      expect(names(out), ['Corpus favourite', 'Other corpus recipe']);
+      expect(out.every((m) => m.localRecency == null), isTrue);
+      expect(out.every((m) => m.localReasons.isEmpty), isTrue);
+      expect(out.first.score, out.last.score);
+    });
+
+    test('a local match with no lastCookedAt is never treated as old', () {
+      expect(WalkinRanker.forgottenFactor(null, now), 0);
       expect(
-        WalkinRanker.forgottenFactor(walkinResult('x', cookCount: 10), now),
+        WalkinRanker.forgottenFactor(const LocalRecency(cookCount: 10), now),
         0,
       );
     });
 
-    test('without the signal the same data gets no recency boost', () {
+    test('without the signal the same local data gets no recency boost', () {
       final plain = classifier.classify('what should I make');
-      final out = WalkinRanker.rank([
-        walkinResult('Alpha', cookCount: 1, lastCookedAt: old),
-        walkinResult('Beta', cookCount: 8, lastCookedAt: old),
-      ], plain, now: now);
+      final out = WalkinRanker.rank(
+        [walkinResult('Alpha'), walkinResult('Beta')],
+        plain,
+        localRecency: WalkinRanker.indexLocalRecency([
+          saved('Alpha', cookCount: 1, last: old),
+          saved('Beta', cookCount: 8, last: old),
+        ]),
+        now: now,
+      );
       expect(names(out), ['Alpha', 'Beta']);
-      expect(out.every((m) => !m.matchReasons.join().contains('cooked')), isTrue);
+      expect(out.every((m) => m.localReasons.isEmpty), isTrue);
     });
 
     test('the "asian / haven\'t had in a while" query returns no Asian cuisine', () {
       final q = classifier.classify(
         "I don't feel like Asian, what haven't I had in a while",
       );
-      final out = WalkinRanker.rank([
-        walkinResult('Pad thai', cuisine: 'Thai', cookCount: 9, lastCookedAt: old),
-        walkinResult('Lasagne', cuisine: 'Italian', cookCount: 8, lastCookedAt: old),
-        walkinResult('Tacos', cuisine: 'Mexican', cookCount: 1, lastCookedAt: old),
-      ], q, now: now);
+      final out = WalkinRanker.rank(
+        [
+          walkinResult('Pad thai', cuisine: 'Thai'),
+          walkinResult('Lasagne', cuisine: 'Italian'),
+          walkinResult('Tacos', cuisine: 'Mexican'),
+        ],
+        q,
+        localRecency: WalkinRanker.indexLocalRecency([
+          saved('Pad thai', cookCount: 9, last: old),
+          saved('Lasagne', cookCount: 8, last: old),
+          saved('Tacos', cookCount: 1, last: old),
+        ]),
+        now: now,
+      );
       expect(names(out), ['Lasagne', 'Tacos']);
     });
   });

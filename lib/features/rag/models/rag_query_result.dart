@@ -23,11 +23,9 @@ class RagQueryResult {
   /// Whether the user has marked this recipe as a favourite.
   final bool isFavourite;
 
-  /// Number of times the recipe has been cooked.
+  /// Number of times the recipe has been cooked, as contributed to the corpus.
+  /// Not the user's own history; see `LocalRecency` for that.
   final int cookCount;
-
-  /// Date the recipe was last cooked. Null when never cooked.
-  final DateTime? lastCookedAt;
 
   /// Whether the recipe originates from the bundled Memoix library.
   final bool isMemoix;
@@ -75,7 +73,6 @@ class RagQueryResult {
     required this.cookCount,
     required this.isMemoix,
     required this.similarityScore,
-    this.lastCookedAt,
     this.time,
     this.isPitNote = false,
     this.cuisine,
@@ -123,7 +120,6 @@ class RagQueryResult {
       cookCount: cookCount,
       isMemoix: isMemoix,
       similarityScore: similarityScore ?? this.similarityScore,
-      lastCookedAt: lastCookedAt,
       time: time,
       isPitNote: isPitNote,
       cuisine: cuisine,
@@ -140,6 +136,8 @@ class RagQueryResult {
   /// Deserializes a [RagQueryResult] from a Supabase response row.
   ///
   /// Expects snake_case keys as returned by a Postgres function or RPC call.
+  /// Recency is deliberately not parsed: the corpus carries none, and any
+  /// `last_cooked_at` key in a response is ignored.
   factory RagQueryResult.fromJson(
     Map<String, dynamic> json, {
     RagMatchSource source = RagMatchSource.structured,
@@ -150,9 +148,6 @@ class RagQueryResult {
       courseLabel: json['course_label'] as String,
       isFavourite: json['is_favourite'] as bool? ?? false,
       cookCount: json['cook_count'] as int? ?? 0,
-      lastCookedAt: json['last_cooked_at'] != null
-          ? DateTime.parse(json['last_cooked_at'] as String)
-          : null,
       isMemoix: json['is_memoix'] as bool? ?? false,
       time: json['time'] as String?,
       isPitNote: json['is_pit_note'] as bool? ?? false,
